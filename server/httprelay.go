@@ -151,6 +151,10 @@ func (s *Server) handleHTTPCreateSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	client := s.newHTTPClient(newHTTPConn(session), session.remoteAddr)
+	if client == nil {
+		writeHTTPRelayError(w, http.StatusServiceUnavailable, "stopping", "The server is stopping")
+		return
+	}
 	go client.listen()
 	config := manager.config
 	writeHTTPRelayJSON(w, http.StatusCreated, httpCreateSessionResponse{
@@ -242,7 +246,7 @@ func (s *Server) handleHTTPSessionPost(w http.ResponseWriter, r *http.Request, s
 	}
 	config := session.config()
 	var request httpInboundRequest
-	if err := decodeHTTPJSON(w, r, &request, int64(config.maxMessageBytes*config.maxBatchMessages)+4096); err != nil {
+	if err := decodeHTTPJSON(w, r, &request, session.bodyLimit()); err != nil {
 		if errors.Is(err, errHTTPBodyTooLarge) {
 			writeHTTPRelayError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Request body is too large")
 			return
@@ -308,7 +312,8 @@ func (s *Server) handleHTTPSessionPost(w http.ResponseWriter, r *http.Request, s
 }
 
 func (s *Server) handleHTTPSessionPoll(w http.ResponseWriter, r *http.Request, session *httpSession) {
-	if err := session.beginPoll(); err != nil {
+	reader, err := session.beginPoll(false)
+	if err != nil {
 		if errors.Is(err, errHTTPPollActive) {
 			writeHTTPRelayError(w, http.StatusConflict, "poll_active", "Another poll is already active")
 			return
@@ -316,7 +321,7 @@ func (s *Server) handleHTTPSessionPoll(w http.ResponseWriter, r *http.Request, s
 		writeHTTPRelayError(w, http.StatusNotFound, "not_found", "HTTP relay session was closed")
 		return
 	}
-	defer session.endPoll()
+	defer session.endPoll(reader)
 	config := session.config()
 	after, err := parseHTTPSequence(r.URL.Query().Get("after"))
 	if err != nil {
@@ -351,6 +356,9 @@ func (s *Server) handleHTTPSessionPoll(w http.ResponseWriter, r *http.Request, s
 		case <-session.notify:
 		case <-timer.C:
 		case <-session.ctx.Done():
+		case <-reader.replaced:
+			writeHTTPRelayError(w, http.StatusConflict, "poll_active", "Another reader has taken over")
+			return
 		}
 		messages, last, _ = session.messagesAfter(after, config.maxBatchMessages)
 	}
@@ -369,8 +377,35 @@ func (s *Server) handleHTTPSessionPoll(w http.ResponseWriter, r *http.Request, s
 
 var errHTTPBodyTooLarge = errors.New("HTTP request body too large")
 
-func decodeHTTPJSON(w http.ResponseWriter, r *http.Request, value interface{}, limit int64) error {
+// requestBodyTimeout bounds how long a client may take to send a request body.
+const requestBodyTimeout = 60 * time.Second
+
+// limitRequestBody bounds the size of a request body and the time it may take to
+// arrive. The returned function lifts the deadline, which would otherwise also
+// apply to whatever follows on the connection.
+func limitRequestBody(w http.ResponseWriter, r *http.Request, limit int64) func() {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	controller := http.NewResponseController(w)
+	// The deadline is not supported by test recorders, which do not need it.
+	_ = controller.SetReadDeadline(time.Now().Add(requestBodyTimeout))
+	return func() { _ = controller.SetReadDeadline(time.Time{}) }
+}
+
+// bodyLimit is the largest request body accepted for the session. It is small
+// until the client joins a channel, since anybody can open a session.
+func (s *httpSession) bodyLimit() int64 {
+	config := s.config()
+	limit := int64(config.maxMessageBytes*config.maxBatchMessages) + 4096
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readLimit > 0 && int64(s.readLimit) < limit {
+		return int64(s.readLimit)
+	}
+	return limit
+}
+
+func decodeHTTPJSON(w http.ResponseWriter, r *http.Request, value interface{}, limit int64) error {
+	defer limitRequestBody(w, r, limit)()
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(value); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -399,8 +434,7 @@ func isJSONContentType(value string) bool {
 
 func isJSONObject(payload []byte) bool {
 	payload = bytes.TrimSpace(payload)
-	var value map[string]interface{}
-	return len(payload) > 0 && payload[0] == '{' && json.Unmarshal(payload, &value) == nil
+	return len(payload) > 0 && payload[0] == '{' && json.Valid(payload)
 }
 
 func parseHTTPSequence(value string) (uint64, error) {

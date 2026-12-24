@@ -72,12 +72,7 @@ func init() {
 		}
 
 		c.SetConnectionType(db.ConnectionType)
-		cc := FindChannel(db.Channel)
-		if cc != nil {
-			cc.Add(c, password)
-			return
-		}
-		AddChannel(db.Channel, password, locked, c)
+		JoinChannel(db.Channel, password, locked, c)
 	})
 
 	cmd_add("protocol_version", func(c *Client, db *Data) {

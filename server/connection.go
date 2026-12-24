@@ -17,7 +17,6 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +30,7 @@ type Server struct {
 	resolved           string // Address the listener is actually bound to.
 	config             *tls.Config
 	messageTerminator  byte
+	joinTimeout        time.Duration // See the constant of the same name.
 	websocket          bool
 	wsPath             string
 	rawFallback        bool
@@ -113,7 +113,7 @@ func (s *Server) accept(listener net.Listener) {
 		}
 		msl.Unlock()
 		listener.Close()
-		s.Done()
+		s.listenerStopped()
 	}()
 	for {
 		conn, err := listener.Accept()
@@ -131,58 +131,79 @@ func (s *Server) accept(listener net.Listener) {
 			conn.Close()
 			continue
 		}
-		client := s.newRawClient(conn, nil)
-		go client.listen()
+		go s.serveRaw(conn)
 	}
 }
 
-// newRawClient registers a connection that speaks the historic newline delimited
-// NVDA Remote protocol. The reader may be nil, or may be a buffered reader that
-// already holds bytes read from the connection during protocol detection. The
-// returned client is registered but not started, the caller must run listen.
-func (s *Server) newRawClient(conn net.Conn, reader *bufio.Reader) *Client {
-	msl.Lock()
-	s.Lock()
-	client := &Client{
-		conn:              newRawConnWithReader(conn, reader, s.messageTerminator),
-		ip:                getIP(conn),
-		port:              getPort(conn),
-		protocol:          "tcp",
-		connectedAt:       time.Now(),
-		s:                 s,
-		messageTerminator: s.messageTerminator,
-		closed:            false,
+// serveRaw completes the TLS handshake, then runs the client. A connection which
+// never finishes its handshake is closed without ever becoming a client.
+func (s *Server) serveRaw(conn net.Conn) {
+	if tc, ok := conn.(*tls.Conn); ok {
+		ctx, cancel := context.WithTimeout(s.ctx, protocolDetectTimeout)
+		err := tc.HandshakeContext(ctx)
+		cancel()
+		if err != nil {
+			conn.Close()
+			Log(LOG_DEBUG, "Closing the connection from "+getIP(conn)+", the TLS handshake failed.\r\n"+err.Error())
+			return
+		}
 	}
-	client.ctx, client.Close = context.WithCancel(s.ctx)
-	s.Add(1)
-	AddClient(client)
-	s.Unlock()
-	msl.Unlock()
-	return client
+	if client := s.newRawClient(conn, nil); client != nil {
+		client.listen()
+	}
 }
 
-func (s *Server) newHTTPClient(conn MessageConn, remoteAddr net.Addr) *Client {
-	msl.Lock()
+// register attaches a new client to the server. It returns nil, after closing
+// the connection, when the server is stopping.
+func (s *Server) register(conn MessageConn, remoteAddr net.Addr, protocol string) *Client {
 	s.Lock()
 	if s.ctx == nil {
 		s.ctx = context.Background()
+	}
+	if s.ctx.Err() != nil {
+		s.Unlock()
+		_ = conn.Close()
+		return nil
 	}
 	client := &Client{
 		conn:              conn,
 		ip:                getIPFromAddr(remoteAddr),
 		port:              getPortFromAddr(remoteAddr),
-		protocol:          "https",
+		protocol:          protocol,
 		connectedAt:       time.Now(),
 		s:                 s,
 		messageTerminator: s.messageTerminator,
-		closed:            false,
+		out:               newOutQueue(),
 	}
 	client.ctx, client.Close = context.WithCancel(s.ctx)
 	s.Add(1)
-	AddClient(client)
 	s.Unlock()
-	msl.Unlock()
+	AddClient(client)
 	return client
+}
+
+// listenerStopped releases the part of the wait group held by a listener, once
+// no client can be registered anymore.
+func (s *Server) listenerStopped() {
+	s.Lock()
+	defer s.Unlock()
+	s.Done()
+}
+
+// newRawClient registers a connection that speaks the historic newline delimited
+// NVDA Remote protocol. The reader may be nil, or may be a buffered reader that
+// already holds bytes read from the connection during protocol detection. The
+// returned client is registered but not started, the caller must run listen. It is
+// nil when the server is stopping.
+func (s *Server) newRawClient(conn net.Conn, reader *bufio.Reader) *Client {
+	s.Lock()
+	terminator := s.messageTerminator
+	s.Unlock()
+	return s.register(newRawConnWithReader(conn, reader, terminator), conn.RemoteAddr(), "tcp")
+}
+
+func (s *Server) newHTTPClient(conn MessageConn, remoteAddr net.Addr) *Client {
+	return s.register(conn, remoteAddr, "https")
 }
 
 // Creates new tcp server instance.
@@ -190,6 +211,7 @@ func New(address string) *Server {
 	server := &Server{
 		address:           address,
 		messageTerminator: '\n',
+		joinTimeout:       joinTimeout,
 	}
 
 	return server
@@ -224,16 +246,4 @@ func getIP(c net.Conn) string {
 		return ""
 	}
 	return strings.Trim(ip, "[]")
-}
-
-func getPort(c net.Conn) int {
-	_, portStr, err := net.SplitHostPort(c.RemoteAddr().String())
-	if err != nil {
-		return 0
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return 0
-	}
-	return port
 }

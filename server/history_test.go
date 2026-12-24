@@ -62,15 +62,13 @@ VALUES (?, ?, ?, ?, ?, ?)`, 4, "192.0.2.20", "master", "test", started.UnixNano(
 VALUES (?, ?, ?, ?, ?)`, started.UnixNano(), 12.5, 3.25, 44.0, 8.5); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	store.close()
 
 	reopened, err := openAdminHistory(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.db.Close()
+	defer reopened.close()
 	connections, err := reopened.loadConnections(nil, nil)
 	if err != nil {
 		t.Fatal(err)

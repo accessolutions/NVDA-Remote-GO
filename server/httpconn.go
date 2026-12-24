@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -221,6 +222,11 @@ func (m *httpRelayManager) closeAll() {
 	}
 }
 
+// httpReader is the request currently receiving the messages of a session.
+type httpReader struct {
+	replaced chan struct{} // Closed when another request takes over.
+}
+
 type httpSession struct {
 	mu                   sync.Mutex
 	id                   string
@@ -233,8 +239,13 @@ type httpSession struct {
 	nextInboundSequence  uint64
 	nextOutboundSequence uint64
 	acknowledgedOutbound uint64
+	// flushedOutbound is the last sequence written to a stream. Those messages
+	// stay in outbound until the client confirms them, so that a stream cut in
+	// between can resume without a hole, but they give way when room is needed.
+	flushedOutbound      uint64
 	pendingOutboundBytes int
-	pollActive           bool
+	reader               *httpReader
+	readLimit            int
 	lastActivity         time.Time
 	writeDeadline        time.Time
 	notify               chan struct{}
@@ -329,6 +340,7 @@ func (s *httpSession) enqueueOutbound(payload []byte) error {
 			s.mu.Unlock()
 			return errHTTPWriteDeadline
 		}
+		s.evictFlushed(backlogLimit, config.maxPendingBytes, len(payloadCopy))
 		if len(s.outbound) < backlogLimit && s.pendingOutboundBytes+len(payloadCopy) <= config.maxPendingBytes {
 			s.nextOutboundSequence++
 			s.outbound = append(s.outbound, sequencedMessage{
@@ -342,10 +354,7 @@ func (s *httpSession) enqueueOutbound(payload []byte) error {
 			// ping_sec seconds, so counting server writes as activity would
 			// keep a session alive forever once its owner has vanished or
 			// never joined.
-			select {
-			case s.notify <- struct{}{}:
-			default:
-			}
+			s.wakeReader()
 			s.mu.Unlock()
 			return nil
 		}
@@ -368,6 +377,34 @@ func (s *httpSession) enqueueOutbound(payload []byte) error {
 			return errHTTPConnClosed
 		}
 	}
+}
+
+// evictFlushed drops the oldest messages already written to a stream, as many as
+// needed to make room for a new one. The caller must hold the lock.
+func (s *httpSession) evictFlushed(maxMessages, maxBytes, incoming int) {
+	remove := 0
+	for remove < len(s.outbound) && s.outbound[remove].sequence <= s.flushedOutbound &&
+		(len(s.outbound)-remove >= maxMessages || s.pendingOutboundBytes+incoming > maxBytes) {
+		s.pendingOutboundBytes -= len(s.outbound[remove].payload)
+		remove++
+	}
+	if remove > 0 {
+		s.outbound = append([]sequencedMessage(nil), s.outbound[remove:]...)
+	}
+}
+
+// markFlushed records what a stream has written, and releases the writers waiting
+// for room. A stream which has been replaced has no say anymore.
+func (s *httpSession) markFlushed(reader *httpReader, sequence uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastActivity = time.Now()
+	if s.reader != reader || sequence <= s.flushedOutbound {
+		return
+	}
+	s.flushedOutbound = sequence
+	close(s.drained)
+	s.drained = make(chan struct{})
 }
 
 func (s *httpSession) acknowledgeOutbound(sequence uint64) error {
@@ -420,24 +457,46 @@ func (s *httpSession) messagesAfter(after uint64, limit int) ([]sequencedMessage
 	return messages, s.nextOutboundSequence, nil
 }
 
-func (s *httpSession) beginPoll() error {
+// beginPoll makes the calling request the reader of the session. There is one at
+// a time. A poll is refused while another reader is active, which never lasts
+// longer than a poll. A stream takes over instead: the previous one may be stuck
+// on a vanished connection, and only the kernel timeout would end it.
+func (s *httpSession) beginPoll(takeOver bool) (*httpReader, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return errHTTPConnClosed
+		return nil, errHTTPConnClosed
 	}
-	if s.pollActive {
-		return errHTTPPollActive
+	if s.reader != nil {
+		if !takeOver {
+			return nil, errHTTPPollActive
+		}
+		close(s.reader.replaced)
 	}
-	s.pollActive = true
+	s.reader = &httpReader{replaced: make(chan struct{})}
+	// Whatever an earlier stream wrote may be lost, only the client can tell.
+	s.flushedOutbound = 0
 	s.lastActivity = time.Now()
-	return nil
+	return s.reader, nil
 }
 
-func (s *httpSession) endPoll() {
+func (s *httpSession) endPoll(reader *httpReader) {
 	s.mu.Lock()
-	s.pollActive = false
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.reader == reader {
+		s.reader = nil
+		return
+	}
+	// The replaced reader may have consumed a wake-up meant for its successor.
+	s.wakeReader()
+}
+
+// wakeReader tells the reader that messages are waiting.
+func (s *httpSession) wakeReader() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
 }
 
 func (s *httpSession) close() {
@@ -479,8 +538,32 @@ func (c *httpConn) ReadMessage() ([]byte, error) {
 	}
 }
 
+// accepts tells whether a message can be carried. Unlike with the other
+// transports, it is embedded in a JSON document or an event, so one which is not
+// valid JSON (Python happily writes NaN, for example) would spoil the whole
+// response, again at every attempt. Such a message must be skipped, as must one
+// which can never fit in the backlog.
+func (c *httpConn) accepts(payload []byte) bool {
+	if !isJSONObject(payload) {
+		Log(LOG_DEBUG, "Skipping a message which is not a valid JSON object for an HTTPS session.")
+		return false
+	}
+	if len(payload) > c.session.config().maxPendingBytes {
+		Log(LOG_CONNECTION, "Skipping a message of "+strconv.Itoa(len(payload))+" bytes, too large for an HTTPS session.")
+		return false
+	}
+	return true
+}
+
 func (c *httpConn) WriteMessage(payload []byte) error {
 	return c.session.enqueueOutbound(payload)
+}
+
+// SetReadLimit lets the request handlers bound what they read.
+func (c *httpConn) SetReadLimit(limit int) {
+	c.session.mu.Lock()
+	defer c.session.mu.Unlock()
+	c.session.readLimit = limit
 }
 
 func (c *httpConn) SetWriteDeadline(deadline time.Time) error {

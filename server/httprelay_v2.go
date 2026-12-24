@@ -60,6 +60,10 @@ func (s *Server) handleHTTPCreateSessionV2(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	client := s.newHTTPClient(newHTTPConn(session), session.remoteAddr)
+	if client == nil {
+		writeHTTPRelayError(w, http.StatusServiceUnavailable, "stopping", "The server is stopping")
+		return
+	}
 	go client.listen()
 	config := manager.config
 	writeHTTPRelayJSON(w, http.StatusCreated, httpCreateSessionResponseV2{
@@ -137,15 +141,12 @@ func (s *Server) handleHTTPSessionStream(w http.ResponseWriter, r *http.Request,
 		writeHTTPRelayError(w, http.StatusBadRequest, "invalid_after", "The after sequence is invalid")
 		return
 	}
-	if err := session.beginPoll(); err != nil {
-		if errors.Is(err, errHTTPPollActive) {
-			writeHTTPRelayError(w, http.StatusConflict, "poll_active", "Another reader is already active")
-			return
-		}
+	reader, err := session.beginPoll(true)
+	if err != nil {
 		writeHTTPRelayError(w, http.StatusNotFound, "not_found", "HTTP relay session was closed")
 		return
 	}
-	defer session.endPoll()
+	defer session.endPoll(reader)
 	if err := session.acknowledgeOutbound(after); err != nil {
 		session.mu.Lock()
 		expectedSequence := session.nextOutboundSequence
@@ -178,6 +179,11 @@ func (s *Server) handleHTTPSessionStream(w http.ResponseWriter, r *http.Request,
 	defer timer.Stop()
 
 	for {
+		select {
+		case <-reader.replaced:
+			return
+		default:
+		}
 		messages, _, err := session.messagesAfter(after, config.maxBatchMessages)
 		if err != nil {
 			return
@@ -190,14 +196,12 @@ func (s *Server) handleHTTPSessionStream(w http.ResponseWriter, r *http.Request,
 		}
 		if len(messages) > 0 {
 			flusher.Flush()
-			// A flushed event has left the server, so the backlog up to that
-			// sequence can be released without waiting for the client, which
-			// only acknowledges every few seconds. Without this the backlog
-			// would keep growing until enqueueOutbound rejects a write and the
-			// relay tears the session down. The sequence always comes from a
-			// queued message, so the acknowledgement cannot be ahead.
-			_ = session.acknowledgeOutbound(after)
-			session.touch()
+			// A flushed event has left the server, but nothing proves it has
+			// arrived. It stays available for a new stream until the client
+			// acknowledges it, which happens every few seconds, or until its
+			// place is needed: waiting for the client would stall any burst
+			// longer than the backlog.
+			session.markFlushed(reader, after)
 			continue
 		}
 		if !timer.Stop() {
@@ -208,6 +212,8 @@ func (s *Server) handleHTTPSessionStream(w http.ResponseWriter, r *http.Request,
 		}
 		timer.Reset(keepalive)
 		select {
+		case <-reader.replaced:
+			return
 		case <-session.notify:
 		case <-timer.C:
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {

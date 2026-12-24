@@ -27,7 +27,7 @@ func main() {
 	}
 	num := Start()
 	if num == 0 {
-		Log_error("No servers started. Shutting down.")
+		Log_error("The server could not open all of its addresses. Shutting down.")
 		Log_close()
 		os.Exit(1)
 	}

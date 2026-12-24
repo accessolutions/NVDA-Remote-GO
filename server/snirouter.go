@@ -166,6 +166,7 @@ func peekServerName(reader *bufio.Reader) string {
 type sniListener struct {
 	inner  net.Listener
 	routes SNIRouteList
+	detect time.Duration
 	conns  chan net.Conn
 	done   chan struct{}
 	once   sync.Once
@@ -178,6 +179,7 @@ func newSNIListener(inner net.Listener, routes SNIRouteList) *sniListener {
 	l := &sniListener{
 		inner:  inner,
 		routes: routes,
+		detect: sniDetectTimeout,
 		conns:  make(chan net.Conn),
 		done:   make(chan struct{}),
 	}
@@ -211,7 +213,7 @@ func (l *sniListener) fail(err error) {
 
 // route decides whether a connection must be forwarded elsewhere.
 func (l *sniListener) route(conn net.Conn) {
-	if err := conn.SetDeadline(time.Now().Add(sniDetectTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(l.detect)); err != nil {
 		conn.Close()
 		return
 	}
@@ -238,7 +240,7 @@ func (l *sniListener) route(conn net.Conn) {
 // bytes already buffered are replayed first, so the target service sees an
 // untouched TLS stream and performs its own handshake.
 func (l *sniListener) forward(conn net.Conn, reader *bufio.Reader, target string) {
-	upstream, err := net.DialTimeout("tcp", target, sniDetectTimeout)
+	upstream, err := net.DialTimeout("tcp", target, l.detect)
 	if err != nil {
 		addr := ""
 		if remote := conn.RemoteAddr(); remote != nil {

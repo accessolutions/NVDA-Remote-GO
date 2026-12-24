@@ -31,10 +31,34 @@ func file_rewrite(file string, data []byte) error {
 
 func fileExists(file string) bool {
 	info, err := os.Stat(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return false
+	return err == nil && !info.IsDir()
+}
+
+// writeFileAtomic replaces a file in one step, so that a crash or a full disk
+// leaves either the old content or the new one, never a truncated file.
+func writeFileAtomic(file string, data []byte, mode os.FileMode) error {
+	w, err := os.CreateTemp(filepath.Dir(file), filepath.Base(file)+".tmp-*")
+	if err != nil {
+		return err
 	}
-	return !info.IsDir()
+	temporary := w.Name()
+	_, err = w.Write(data)
+	if err == nil {
+		err = w.Chmod(mode)
+	}
+	if err == nil {
+		err = w.Sync()
+	}
+	if closeErr := w.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(temporary, file)
+	}
+	if err != nil {
+		_ = os.Remove(temporary)
+	}
+	return err
 }
 
 func cleanPath(p string) string {

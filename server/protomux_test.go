@@ -27,7 +27,7 @@ func startMuxServer(t *testing.T, rawFallback bool) string {
 	config.MinVersion = tls.VersionTLS12
 
 	previous := protocolDetectTimeout
-	protocolDetectTimeout = 500 * time.Millisecond
+	protocolDetectTimeout = 3 * time.Second
 
 	s := NewWithTLSConfig("127.0.0.1:0", config)
 	s.websocket = true

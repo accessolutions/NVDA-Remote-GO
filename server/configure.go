@@ -159,6 +159,7 @@ func Configure() error {
 		httpRelayV2Path = DEFAULT_HTTP_V2_PATH
 	}
 	if err := validateHTTPRelayConfiguration(httpRelayEnabled, httpRelayPath, httpRelayV2Enabled, httpRelayV2Path, adminPath, len(wsAddresses), httpRelayConfigFromFlags()); err != nil {
+		Log_error("Invalid HTTPS relay configuration: " + err.Error() + ".\r\nUnable to start server.")
 		return err
 	}
 
@@ -178,24 +179,30 @@ func Configure() error {
 		Log_close()
 		os.Exit(1)
 	}
-	if err := validateAdminConfiguration(adminEnabled, len(wsAddresses)); err != nil {
-		Log_error(err.Error() + "\r\nUnable to start server.")
-		Launch_fail()
-		return err
-	}
-	if adminDataFile == "" {
-		if adminPasswordFile != "" {
-			adminDataFile = filepath.Join(filepath.Dir(adminPasswordFile), "admin-history.db")
-		} else {
-			adminDataFile = "admin-history.db"
+	// Without -launch the program only writes a certificate or a configuration file:
+	// no client will connect, so the dashboard and its files are not needed.
+	if Launch {
+		if err := validateAdminConfiguration(adminEnabled, len(wsAddresses)); err != nil {
+			Log_error(err.Error() + "\r\nUnable to start server.")
+			return err
 		}
-	}
-	// The password and the block list decide which clients are accepted, so both
-	// must be known before the first listener opens, not when the dashboard is served.
-	loadAdminPassword()
-	startAdminHistory()
-	if !adminPasswordDefined() {
-		Log(LOG_INFO, "The administration password is not defined yet. NVDA Remote connections will be refused until it is set at "+adminPath+"/setup.")
+		if adminDataFile == "" {
+			if adminPasswordFile != "" {
+				adminDataFile = filepath.Join(filepath.Dir(adminPasswordFile), "admin-history.db")
+			} else {
+				adminDataFile = "admin-history.db"
+			}
+		}
+		// The password and the block list decide which clients are accepted, so both
+		// must be known before the first listener opens, not when the dashboard is served.
+		if err := loadAdminPassword(); err != nil {
+			Log_error("Unable to read the administration password.\r\n" + err.Error() + "\r\nUnable to start server.")
+			return err
+		}
+		startAdminHistory()
+		if !adminPasswordDefined() {
+			Log(LOG_INFO, "The administration password is not defined yet. NVDA Remote connections will be refused until it is set at "+adminPath+"/setup.")
+		}
 	}
 
 	if !screenShare && (len(turnUrls) > 0 || !default_turn_secret(turnSecret) || !default_turn_secret_file(turnSecretFile)) {
@@ -222,13 +229,16 @@ func Configure() error {
 	var config *tls.Config
 	var err error
 
-	if !default_cert_file(cert) && !fileExists(cert) {
-		Log(LOG_INFO, "The certificate file at "+cert+" does not exist.")
-		generate = true
-	}
-	if !default_key_file(key) && !fileExists(key) {
-		Log(LOG_INFO, "The key file at "+key+" does not exist.")
-		generate = true
+	// A certificate which was asked for but is missing stops the server. Falling
+	// back to a self-signed one would look like a success while every client
+	// checking the certificate is refused.
+	for _, file := range []string{cert, key} {
+		if file != "" && !fileExists(file) {
+			err := errors.New("the certificate or key file at " + file + " does not exist or cannot be read")
+			Log_error(err.Error() + "\r\nUnable to start server.")
+			Launch_fail()
+			return err
+		}
 	}
 	if default_cert_file(cert) || default_key_file(key) {
 		generate = true
@@ -332,22 +342,18 @@ func Configure() error {
 	return nil
 }
 
+// Start opens every listener and returns their number, or zero when one of them
+// cannot be opened. Running with part of the ports would hide the failure from
+// whatever supervises the server, which could otherwise try again.
 func Start() int {
 	num := 0
-	var err error
-
-	for i := range Servers {
-		err = Servers[i].Listen()
-		if err != nil {
-			Log_error("Unable to listen on address " + Servers[i].address + ".\r\n" + err.Error())
-			Servers[i] = nil
-			continue
+	for _, s := range Servers {
+		if err := s.Listen(); err != nil {
+			Log_error("Unable to listen on address " + s.address + ".\r\n" + err.Error())
+			StopServers()
+			return 0
 		}
 		num++
-	}
-	if num == 0 {
-		Servers = nil
-		return num
 	}
 
 	Log(LOG_DEBUG, "Number of servers started: "+strconv.Itoa(num))

@@ -8,8 +8,10 @@ After=network.target
 [Service]
 Type=simple
 User=sample
+# Needed to listen on port 443 without being root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 Group=sample
-ExecStart=/home/sample/bin/nvdaRemoteServer -cert-file /home/sample/nvdaRemoteServer/cert.crt -key-file /home/sample/nvdaRemoteServer/cert.key -log-level=3
+ExecStart=/home/sample/bin/nvdaRemoteServer -cert-file /home/sample/nvdaRemoteServer/cert.crt -key-file /home/sample/nvdaRemoteServer/cert.key -ws-address :443 -admin-password-file /home/sample/nvdaRemoteServer/admin.hash -log-level=3
 StandardOutput=append:/home/sample/nvdaRemoteServer/stdout.log
 StandardError=append:/home/sample/nvdaRemoteServer/stderr.log
 Restart=always

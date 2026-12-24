@@ -196,9 +196,10 @@ func TestHTTPRelayV2StreamSurvivesUnacknowledgedBurst(t *testing.T) {
 	}
 }
 
-// TestHTTPRelayV2StreamReleasesBacklogOnFlush proves the writer frees the
-// backlog itself, so a session that never hears from its client still drains.
-func TestHTTPRelayV2StreamReleasesBacklogOnFlush(t *testing.T) {
+// TestHTTPRelayV2StreamKeepsFlushedMessagesUntilAcknowledged covers a stream cut
+// after the server wrote to it: nothing proves the client got the messages, so a
+// new stream must be able to ask for them again.
+func TestHTTPRelayV2StreamKeepsFlushedMessagesUntilAcknowledged(t *testing.T) {
 	s, testServer := startHTTPRelayV2TestServer(t)
 	sessionID, token, _ := createHTTPRelayV2Session(t, testServer)
 	response, reader := openHTTPRelayV2Stream(t, testServer, sessionID, token, 0)
@@ -216,19 +217,21 @@ func TestHTTPRelayV2StreamReleasesBacklogOnFlush(t *testing.T) {
 			t.Fatalf("reading message %d failed: %v", i+1, err)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		session.mu.Lock()
-		acknowledged := session.acknowledgedOutbound
-		backlog := len(session.outbound)
-		session.mu.Unlock()
-		if acknowledged == 3 && backlog == 0 {
-			return
+	response.Body.Close()
+	again, reader := openHTTPRelayV2Stream(t, testServer, sessionID, token, 1)
+	defer again.Body.Close()
+	readHTTPRelayV2Ready(t, reader)
+	for _, want := range []string{"id: 2\n", "id: 3\n"} {
+		block, err := readHTTPRelayV2BlockWithTimeout(reader, time.Second)
+		if err != nil || !strings.HasPrefix(block, want) {
+			t.Fatalf("expected %q to be replayed, got %q, %v", want, block, err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the flushed backlog was not released: acknowledged=%d backlog=%d", acknowledged, backlog)
-		}
-		time.Sleep(10 * time.Millisecond)
+	}
+	postHTTPRelayV2Acknowledgement(t, testServer, sessionID, token, 3).Body.Close()
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if len(session.outbound) != 0 {
+		t.Fatalf("%d messages remain after the acknowledgement", len(session.outbound))
 	}
 }
 
@@ -342,25 +345,28 @@ func TestHTTPRelayV2StreamReplaysAfterSequence(t *testing.T) {
 	}
 }
 
-func TestHTTPRelayV2StreamRejectsSecondReader(t *testing.T) {
-	_, testServer := startHTTPRelayV2TestServer(t)
+// A client coming back after a network change must not wait for the server to
+// notice that its previous connection is dead.
+func TestHTTPRelayV2StreamIsTakenOverByANewReader(t *testing.T) {
+	s, testServer := startHTTPRelayV2TestServer(t)
 	sessionID, token, _ := createHTTPRelayV2Session(t, testServer)
 	firstResponse, firstReader := openHTTPRelayV2Stream(t, testServer, sessionID, token, 0)
 	defer firstResponse.Body.Close()
 	readHTTPRelayV2Ready(t, firstReader)
-	url := testServer.URL + "/remote/http/v2/sessions/" + sessionID + "/stream"
-	request, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatalf("creating second stream request failed: %v", err)
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	secondResponse, err := testServer.Client().Do(request)
-	if err != nil {
-		t.Fatalf("opening second stream failed: %v", err)
-	}
+	secondResponse, secondReader := openHTTPRelayV2Stream(t, testServer, sessionID, token, 0)
 	defer secondResponse.Body.Close()
-	if secondResponse.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 for a second reader, got %d", secondResponse.StatusCode)
+	readHTTPRelayV2Ready(t, secondReader)
+	if _, err := io.ReadAll(firstReader); err != nil {
+		t.Fatalf("the first stream was not ended cleanly: %v", err)
+	}
+	for i := 1; i <= 20; i++ {
+		if err := s.httpRelay().get(sessionID).enqueueOutbound([]byte(`{"type":"ping"}`)); err != nil {
+			t.Fatal(err)
+		}
+		block, err := readHTTPRelayV2BlockWithTimeout(secondReader, 500*time.Millisecond)
+		if err != nil || !strings.HasPrefix(block, "id: "+strconv.Itoa(i)+"\n") {
+			t.Fatalf("message %d did not reach the new stream: %q, %v", i, block, err)
+		}
 	}
 }
 

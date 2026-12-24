@@ -1,7 +1,6 @@
 package server
 
 import (
-	"runtime"
 	"strconv"
 	"sync"
 )
@@ -63,9 +62,21 @@ func RemoveClient(c *Client) {
 	}
 }
 
-func AddChannel(name, password string, locked bool, c *Client) {
+// JoinChannel puts a client in the channel of the given name, creating it when
+// needed. Two clients arriving together get the same channel, and a client
+// arriving while the last member leaves gets a new one.
+func JoinChannel(name, password string, locked bool, c *Client) {
+	for !findOrCreateChannel(name, password, locked).Add(c, password) {
+		// The channel closed in the meantime: the next lookup replaces it.
+	}
+}
+
+func findOrCreateChannel(name, password string, locked bool) *ClientChannel {
 	sl.Lock()
 	defer sl.Unlock()
+	if cc, exists := channels[name]; exists && !cc.isClosed() {
+		return cc
+	}
 	if channels == nil {
 		channels = make(map[string]*ClientChannel)
 	}
@@ -79,8 +90,9 @@ func AddChannel(name, password string, locked bool, c *Client) {
 		}
 	}
 	Log(LOG_CHANNEL, logstr)
-	cc := NewClientChannel(name, password, locked, c)
+	cc := newClientChannel(name, password, locked)
 	channels[name] = cc
+	return cc
 }
 
 func FindChannel(name string) *ClientChannel {
@@ -96,13 +108,14 @@ func FindChannel(name string) *ClientChannel {
 	return c
 }
 
-func RemoveChannel(name string) {
-	c := FindChannel(name)
-	if c == nil {
-		return
-	}
+// removeChannel forgets a closed channel, unless another one has already taken
+// its name.
+func removeChannel(name string, cc *ClientChannel) {
 	sl.Lock()
 	defer sl.Unlock()
+	if channels[name] != cc {
+		return
+	}
 	delete(channels, name)
 	Log(LOG_CHANNEL, "Channel "+name+" has been removed.")
 	if len(channels) == 0 {
@@ -125,17 +138,19 @@ func snapshotClients() ([]*Client, int) {
 	return list, len(channels)
 }
 
-func MessageReceived(c *Client, pmsg []byte) {
+// MessageReceived handles one message. It reports false when the connection must
+// be closed.
+func MessageReceived(c *Client, pmsg []byte) bool {
 	var err error
 	id := c.GetID()
 	if !FindClient(c) {
 		Log_error("A client object was not found from the connection receiving a message, number " + strconv.Itoa(id) + ". Unexpected behavior encountered. Closing connection.")
-		runtime.Goexit()
+		return false
 	}
 	cc := c.GetChannel()
 	if cc != nil {
 		if HandleScreenShare(c, cc, pmsg) {
-			return
+			return true
 		}
 		if sendOrigin {
 			pmsg, err = JsonAdd(pmsg, "origin", id)
@@ -144,14 +159,14 @@ func MessageReceived(c *Client, pmsg []byte) {
 			}
 		}
 		cc.SendOthers(pmsg, c)
-		return
+		return true
 	}
 	authErr := Authorize(c, pmsg)
 	if authErr != nil {
 		Log(LOG_DEBUG, "Authorization failure for client "+strconv.Itoa(id)+".\r\n"+authErr.Error())
-		c.Close()
-		runtime.Goexit()
+		return false
 	}
+	return true
 }
 
 func Authorize(c *Client, data []byte) error {

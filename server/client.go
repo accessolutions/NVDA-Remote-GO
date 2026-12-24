@@ -18,6 +18,18 @@ const ping_sec int = 30
 
 const write_sec int = 8
 
+// joinTimeout bounds how long a connection may stay without joining a channel.
+// Genuine clients join as soon as they are connected.
+const joinTimeout = 60 * time.Second
+
+// Largest message accepted from a client. Before it joins a channel, a client
+// has nothing long to say, and anybody can connect. Afterwards the limit leaves
+// room for a whole clipboard or a file sent in one piece by older clients.
+const (
+	maxMessageBeforeJoin = 256 << 10
+	maxMessageAfterJoin  = 64 << 20
+)
+
 type Client struct {
 	sync.Mutex
 	conn              MessageConn
@@ -34,10 +46,9 @@ type Client struct {
 	auth              bool
 	ctx               context.Context
 	Close             context.CancelFunc
-	t                 *time.Ticker
 	s                 *Server
 	closed            bool
-	sd                chan []byte
+	out               *outQueue
 	capabilities      []string
 	historyID         int64
 	sigCount          int
@@ -102,7 +113,6 @@ func (c *Client) SetConnectionType(ctype string) {
 	defer c.Unlock()
 	c.Lock()
 	c.connectionType = ctype
-	go updateHistoryClient(c)
 }
 
 func (c *Client) GetPort() int {
@@ -194,97 +204,126 @@ func (c *Client) AllowSignaling() bool {
 	return c.sigCount <= signalingWindowMax
 }
 
+// writeTimeout bounds one write. The base delay suits the small messages which
+// make up nearly all the traffic; large ones get time in proportion, counting on
+// at least 128 KiB per second, so a file is not cut on a slow but working link.
+func writeTimeout(size int) time.Duration {
+	return time.Duration(write_sec)*time.Second + time.Duration(size/(128<<10))*time.Second
+}
+
+// write sends one message over the connection.
+func (c *Client) write(b []byte) error {
+	if filter, ok := c.conn.(interface{ accepts([]byte) bool }); ok && !filter.accepts(b) {
+		return nil
+	}
+	if loglevel >= LOG_PROTOCOL {
+		Log(LOG_PROTOCOL, "Data sent to client "+strconv.Itoa(c.GetID())+"\r\n"+string(b))
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout(len(b)))); err != nil {
+		return err
+	}
+	return c.conn.WriteMessage(b)
+}
+
+// writeLoop is the only place writing protocol messages to the connection. It
+// also pings an idle client, and cuts one which never joins a channel.
+func (c *Client) writeLoop() {
+	ping := time.NewTicker(time.Duration(ping_sec) * time.Second)
+	defer ping.Stop()
+	join := time.NewTimer(c.s.joinTimeout)
+	defer join.Stop()
+	for {
+		var b []byte
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-join.C:
+			if c.GetChannel() == nil {
+				Log(LOG_CONNECTION, "Client "+strconv.Itoa(c.GetID())+" has not joined any channel in time. Closing connection.")
+				c.Close()
+				return
+			}
+			continue
+		case <-ping.C:
+			b = ping_msg
+		case <-c.out.wake:
+			b = c.out.pop()
+		}
+		for b != nil {
+			if err := c.write(b); err != nil {
+				Log(LOG_DEBUG, "Error sending message to client "+strconv.Itoa(c.GetID())+".\r\n"+err.Error()+"\r\nClosing connection.")
+				c.Close()
+				return
+			}
+			ping.Reset(time.Duration(ping_sec) * time.Second)
+			if c.ctx.Err() != nil {
+				return
+			}
+			b = c.out.pop()
+		}
+	}
+}
+
+// closeOnDone closes the connection as soon as the client is told to stop. It
+// must never wait for anything else: closing the connection is what releases a
+// blocked read or write.
+func (c *Client) closeOnDone() {
+	<-c.ctx.Done()
+	c.Lock()
+	c.closed = true
+	c.Unlock()
+	c.out.close()
+	_ = c.conn.Close()
+}
+
+func (c *Client) isClosed() bool {
+	c.Lock()
+	defer c.Unlock()
+	return c.closed
+}
+
 // Handle client data.
 func (c *Client) listen() {
-	c.Lock()
-	c.t = time.NewTicker(time.Duration(ping_sec) * time.Second)
-	conn := c.conn
-	idstr := strconv.Itoa(c.id)
-	c.Unlock()
-	// Send data to client.
-	c.sd = make(chan []byte, 100)
-	go func() {
-		for b := range c.sd {
-			if len(b) == 0 {
-				c.Close()
-				return
-			}
-			Log(LOG_PROTOCOL, "Data sent to client "+idstr+"\r\n"+string(b))
-			_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(write_sec) * time.Second))
-			err := conn.WriteMessage(b)
-			if err != nil {
-				Log(LOG_DEBUG, "Error sending message to client "+idstr+".\r\n"+err.Error()+"\r\nClosing connection.")
-				c.Close()
-				return
-			}
-			c.t.Reset(time.Duration(ping_sec) * time.Second)
-		}
-	}()
-	// Stopping and pinging our client
-	go func() {
-		for {
-			select {
-			case <-c.ctx.Done():
-				msl.Lock()
-				c.s.Lock()
-				c.t.Stop()
-				c.Lock()
-				c.conn.Close()
-				c.closed = true
-				close(c.sd)
-				c.Unlock()
-				c.s.Unlock()
-				msl.Unlock()
-				return
-			case <-c.t.C:
-				c.Send(ping_msg)
-			}
-		}
-	}()
 	defer c.s.Done()
 	defer RemoveClient(c)
 	defer c.Close()
+	c.conn.SetReadLimit(maxMessageBeforeJoin)
+	go c.closeOnDone()
+	go c.writeLoop()
+	joined := false
 	for {
-		message, err := conn.ReadMessage()
+		message, err := c.conn.ReadMessage()
 		if err != nil {
-			msl.Lock()
-			if !stoppingServers {
-				c.Lock()
-				if !c.closed {
-					if !errors.Is(err, io.EOF) {
-						Log(LOG_DEBUG, "Error receiving message from client "+idstr+".\r\n"+err.Error()+"\r\nClosing connection.")
-					}
-				}
-				c.Unlock()
+			if !c.isClosed() && !errors.Is(err, io.EOF) {
+				Log(LOG_DEBUG, "Error receiving message from client "+strconv.Itoa(c.GetID())+".\r\n"+err.Error()+"\r\nClosing connection.")
 			}
-			msl.Unlock()
 			return
 		}
 		c.markReceived()
 		if len(message) == 0 {
-			Log(LOG_DEBUG, "Received empty message from client "+idstr)
 			continue
 		}
-		Log(LOG_PROTOCOL, "Data received from client "+idstr+"\r\n"+string(message))
-		MessageReceived(c, message)
+		if loglevel >= LOG_PROTOCOL {
+			Log(LOG_PROTOCOL, "Data received from client "+strconv.Itoa(c.GetID())+"\r\n"+string(message))
+		}
+		if !MessageReceived(c, message) {
+			return
+		}
+		if !joined && c.GetChannel() != nil {
+			joined = true
+			c.conn.SetReadLimit(maxMessageAfterJoin)
+		}
 	}
 }
 
-// Send bytes to client.
+// Send queues bytes for the client. It never blocks, and must not: callers may
+// hold the lock of a channel. A client too far behind is disconnected.
 func (c *Client) Send(b []byte) {
-	defer func() {
-		if r := recover(); r != nil {
-			c.Close()
-		}
-	}()
-	c.Lock()
-	if c.closed {
-		c.Unlock()
+	if len(b) == 0 || c.out == nil {
 		return
 	}
-	c.Unlock()
-	if len(b) == 0 {
-		return
+	if !c.out.push(b) {
+		Log(LOG_CONNECTION, "Client "+strconv.Itoa(c.GetID())+" is too slow to receive its messages. Closing connection.")
+		c.Close()
 	}
-	c.sd <- b
 }

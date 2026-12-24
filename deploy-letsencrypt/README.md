@@ -64,10 +64,10 @@ incohérente : `-screen-share` sans `-turn-url`, une URL `turn:`/`turns:` sans
 Exemple de `.env` :
 
 ```sh
-SERVER_ARGS=-conf-read=false -ws-address :443 -screen-share \
+SERVER_ARGS="-conf-read=false -ws-address :443 -screen-share \
   -turn-url stun:nvdaremote.example.com:3478 \
   -turn-url turns:nvdaremote.example.com:5349 \
-  -turn-secret-file /etc/nvdaremote/turn-secret -turn-ttl 3600
+  -turn-secret-file /etc/nvdaremote/turn-secret -turn-ttl 3600"
 TURN_SECRET_FILE=/etc/nvdaremote/turn-secret
 ```
 

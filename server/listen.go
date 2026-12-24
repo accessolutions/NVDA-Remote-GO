@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -25,6 +26,14 @@ const (
 	keepAliveInterval = 5 * time.Second
 	keepAliveCount    = 4
 	deadPeerTimeout   = 60 * time.Second
+)
+
+// Pace of the attempts after a failure to accept a connection: about a minute in
+// total before giving up.
+const (
+	acceptRetryMin    = 5 * time.Millisecond
+	acceptRetryMax    = time.Second
+	acceptMaxFailures = 60
 )
 
 // listenTCP opens a TCP listener whose accepted connections give up on a
@@ -51,10 +60,31 @@ type tunedListener struct {
 	warnOnce sync.Once
 }
 
+// Accept waits for the next connection. An error such as running out of file
+// descriptors goes away by itself, so it is retried: giving up at once would
+// close the port for good and disconnect everyone on it. If the listener really
+// is broken, the whole server stops so that its supervisor starts it again,
+// rather than staying up with a dead port.
 func (l *tunedListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	delay := acceptRetryMin
+	var conn net.Conn
+	for failures := 0; ; {
+		var err error
+		if conn, err = l.Listener.Accept(); err == nil {
+			break
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return nil, err
+		}
+		failures++
+		if failures > acceptMaxFailures {
+			Log_error("The listener at " + l.Addr().String() + " keeps failing. Stopping the server.\r\n" + err.Error())
+			StopServers()
+			return nil, err
+		}
+		Log(LOG_INFO, "Warning: unable to accept a connection at "+l.Addr().String()+", trying again. "+err.Error())
+		time.Sleep(delay)
+		delay = min(delay*2, acceptRetryMax)
 	}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		if err := setDeadPeerTimeout(tcp, deadPeerTimeout); err != nil {

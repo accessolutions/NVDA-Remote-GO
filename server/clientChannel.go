@@ -17,6 +17,7 @@ type ClientChannel struct {
 	name          string
 	password      string
 	locked        bool
+	closed        bool // The last member left; nobody can join anymore.
 	ClientsAll    map[int]*Client
 	ClientsMaster map[int]*Client
 	ClientsSlave  map[int]*Client
@@ -52,9 +53,14 @@ func (c *ClientChannel) Lmotd(ctype, name, password string) string {
 	}
 }
 
-func (c *ClientChannel) Add(client *Client, password string) {
+// Add puts a client in the channel. It reports false when the channel has closed
+// in the meantime, in which case the client was not added.
+func (c *ClientChannel) Add(client *Client, password string) bool {
 	defer c.Unlock()
 	c.Lock()
+	if c.closed {
+		return false
+	}
 	auth := false
 	client.SetAuthorized(false)
 	id := client.GetID()
@@ -86,7 +92,7 @@ func (c *ClientChannel) Add(client *Client, password string) {
 	}
 	_, exists := c.ClientsAll[id]
 	if exists {
-		return
+		return true
 	}
 	c.ClientsAll[id] = client
 	client.SetChannel(c)
@@ -103,7 +109,7 @@ func (c *ClientChannel) Add(client *Client, password string) {
 	}
 	enc, encerr := Encode(scdb)
 	if encerr == nil {
-		c.SendAll(enc, client)
+		c.sendAll(enc, client)
 	} else {
 		Log(LOG_DEBUG, "Error encoding JSON for client "+strconv.Itoa(id)+" while trying to add them to channel "+c.name+"\r\n"+encerr.Error())
 	}
@@ -172,32 +178,27 @@ func (c *ClientChannel) Add(client *Client, password string) {
 		}
 	}
 	Log(LOG_CHANNEL, logstr+".")
+	return true
 }
 
+// Remove takes a client out of the channel, and closes the channel when it was
+// the last one.
 func (c *ClientChannel) Remove(client *Client) {
-	defer c.EndIfEmpty()
+	if c.remove(client) {
+		removeChannel(c.name, c)
+	}
+}
+
+func (c *ClientChannel) remove(client *Client) bool {
 	defer c.Unlock()
 	c.Lock()
 	id := client.GetID()
-	connection := client.GetConnectionType()
-	switch connection {
-	case connTypeMaster:
-		_, exists := c.ClientsMaster[id]
-		if !exists {
-			break
-		}
-		delete(c.ClientsMaster, id)
-	case connTypeSlave:
-		_, exists := c.ClientsSlave[id]
-		if !exists {
-			break
-		}
-		delete(c.ClientsSlave, id)
+	if _, exists := c.ClientsAll[id]; !exists {
+		return false
 	}
-	_, exists := c.ClientsAll[id]
-	if exists {
-		delete(c.ClientsAll, id)
-	}
+	delete(c.ClientsMaster, id)
+	delete(c.ClientsSlave, id)
+	delete(c.ClientsAll, id)
 	client.ClearChannel()
 	scdb := Data{
 		Type:   "client_left",
@@ -205,49 +206,29 @@ func (c *ClientChannel) Remove(client *Client) {
 		Origin: id,
 		Client: &ClientData{
 			ID:             id,
-			ConnectionType: connection,
+			ConnectionType: client.GetConnectionType(),
 		},
 	}
 	enc, encerr := Encode(scdb)
 	if encerr == nil {
-		c.SendAll(enc, client)
+		c.sendAll(enc, client)
 	}
 	Log(LOG_CHANNEL, "Client "+strconv.Itoa(id)+" has left channel "+c.name)
+	// Closing under the same lock as the last departure leaves no moment where a
+	// newcomer could join a channel about to disappear.
+	c.closed = len(c.ClientsAll) == 0
+	return c.closed
 }
 
-func (c *ClientChannel) EndIfEmpty() bool {
+func (c *ClientChannel) isClosed() bool {
 	c.Lock()
-	if len(c.ClientsAll) > 0 {
-		c.Unlock()
-		return false
-	}
-	c.Unlock()
-	c.Quit()
-	return true
-}
-
-func (c *ClientChannel) Quit() {
 	defer c.Unlock()
-	c.Lock()
-	if c.ClientsAll == nil {
-		RemoveChannel(c.name)
-		return
-	}
-	for id, client := range c.ClientsAll {
-		delete(c.ClientsMaster, id)
-		delete(c.ClientsSlave, id)
-		client.ClearChannel()
-	}
-	c.ClientsAll = nil
-	c.ClientsMaster = nil
-	c.ClientsSlave = nil
-	RemoveChannel(c.name)
+	return c.closed
 }
 
-func (c *ClientChannel) SendAll(msg []byte, client *Client) {
-	if len(c.ClientsAll) == 0 {
-		return
-	}
+// sendAll sends a message to everyone but the given client. The caller must hold
+// the lock, which is safe because Client.Send never blocks.
+func (c *ClientChannel) sendAll(msg []byte, client *Client) {
 	for _, sc := range c.ClientsAll {
 		if client != nil && client == sc {
 			continue
@@ -256,14 +237,18 @@ func (c *ClientChannel) SendAll(msg []byte, client *Client) {
 	}
 }
 
+// SendOthers relays a message to the other side of the channel. The members are
+// walked under the lock: Go stops the whole process when a map changes while it
+// is being read.
 func (c *ClientChannel) SendOthers(msg []byte, client *Client) {
 	if client == nil {
 		return
 	}
 	connection := client.GetConnectionType()
-	var clients map[int]*Client
 	auth := client.GetAuthorized()
 	c.Lock()
+	defer c.Unlock()
+	var clients map[int]*Client
 	switch connection {
 	case connTypeMaster:
 		clients = c.ClientsSlave
@@ -272,14 +257,15 @@ func (c *ClientChannel) SendOthers(msg []byte, client *Client) {
 	default:
 		clients = c.ClientsAll
 	}
-	c.Unlock()
 	if len(clients) == 0 {
 		if connection == connTypeMaster {
 			client.Send([]byte("{\"type\":\"nvda_not_connected\"}"))
 		}
 		return
 	}
-	if connection == connTypeMaster && !auth {
+	// Only a controlled computer may speak without authorization. Any other role,
+	// known or not, reaches controlled computers and needs the password.
+	if connection != connTypeSlave && !auth {
 		return
 	}
 	for _, sc := range clients {
@@ -308,8 +294,8 @@ func (c *ClientChannel) FindClientByID(id int) *Client {
 	return client
 }
 
-func NewClientChannel(name, password string, locked bool, client *Client) *ClientChannel {
-	c := &ClientChannel{
+func newClientChannel(name, password string, locked bool) *ClientChannel {
+	return &ClientChannel{
 		name:          name,
 		locked:        locked,
 		password:      password,
@@ -317,8 +303,6 @@ func NewClientChannel(name, password string, locked bool, client *Client) *Clien
 		ClientsMaster: make(map[int]*Client),
 		ClientsSlave:  make(map[int]*Client),
 	}
-	c.Add(client, password)
-	return c
 }
 
 func getChannelParams(name string) (string, string, bool) {

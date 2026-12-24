@@ -97,7 +97,7 @@ func (s *Server) listenWebSocket() error {
 		}
 		_ = httpServer.Close()
 		serveListener.Close()
-		s.Done()
+		s.listenerStopped()
 	}()
 
 	go func() {
@@ -130,24 +130,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msl.Lock()
-	s.Lock()
-	client := &Client{
-		conn:              newWSConn(conn),
-		ip:                getIPFromAddr(conn.RemoteAddr()),
-		port:              getPortFromAddr(conn.RemoteAddr()),
-		protocol:          "websocket",
-		connectedAt:       time.Now(),
-		s:                 s,
-		messageTerminator: s.messageTerminator,
-		closed:            false,
+	if client := s.register(newWSConn(conn), conn.RemoteAddr(), "websocket"); client != nil {
+		client.listen()
 	}
-	client.ctx, client.Close = context.WithCancel(s.ctx)
-	s.Add(1)
-	AddClient(client)
-	s.Unlock()
-	msl.Unlock()
-	client.listen()
 }
 
 // getIPFromAddr extracts the IP portion from a network address.

@@ -127,8 +127,9 @@ func (p *protocolListener) classify(conn net.Conn) {
 			conn.Close()
 			return
 		}
-		client := p.s.newRawClient(conn, reader)
-		go client.listen()
+		if client := p.s.newRawClient(conn, reader); client != nil {
+			client.listen()
+		}
 		return
 	}
 	select {

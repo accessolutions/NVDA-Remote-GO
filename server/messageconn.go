@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"net"
 	"time"
 
@@ -19,6 +20,9 @@ type MessageConn interface {
 	// WriteMessage writes a single, complete protocol message, adding any framing
 	// required by the underlying transport.
 	WriteMessage(b []byte) error
+	// SetReadLimit bounds the size of the messages read from now on. Reading a
+	// larger one fails. It must be called from the reading goroutine.
+	SetReadLimit(limit int)
 	// SetWriteDeadline sets the deadline for future WriteMessage calls.
 	SetWriteDeadline(t time.Time) error
 	// Close closes the underlying connection.
@@ -34,7 +38,10 @@ type rawConn struct {
 	conn       net.Conn
 	reader     *bufio.Reader
 	terminator byte
+	limit      int
 }
+
+var errMessageTooLarge = errors.New("the message exceeds the size limit")
 
 func newRawConn(conn net.Conn, terminator byte) *rawConn {
 	return newRawConnWithReader(conn, nil, terminator)
@@ -56,22 +63,36 @@ func newRawConnWithReader(conn net.Conn, reader *bufio.Reader, terminator byte) 
 }
 
 func (r *rawConn) ReadMessage() ([]byte, error) {
-	message, err := r.reader.ReadBytes(r.terminator)
-	if err != nil {
-		return nil, err
+	var message []byte
+	for {
+		part, err := r.reader.ReadSlice(r.terminator)
+		if r.limit > 0 && len(message)+len(part) > r.limit {
+			return nil, errMessageTooLarge
+		}
+		// The slice belongs to the reader, so it has to be copied.
+		message = append(message, part...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return bytes.TrimRight(message, string(r.terminator)), nil
 	}
-	return bytes.TrimRight(message, string(r.terminator)), nil
+}
+
+func (r *rawConn) SetReadLimit(limit int) {
+	r.limit = limit
 }
 
 func (r *rawConn) WriteMessage(b []byte) error {
-	num, err := r.conn.Write(append(b, r.terminator))
-	if err != nil {
-		return err
-	}
-	if num < len(b)+1 {
-		return net.ErrClosed
-	}
-	return nil
+	// The same slice is sent to several clients at once, so the terminator must
+	// be added to a copy rather than written in its spare capacity.
+	framed := make([]byte, len(b)+1)
+	copy(framed, b)
+	framed[len(b)] = r.terminator
+	_, err := r.conn.Write(framed)
+	return err
 }
 
 func (r *rawConn) SetWriteDeadline(t time.Time) error {
@@ -107,6 +128,10 @@ func (w *wsConn) ReadMessage() ([]byte, error) {
 
 func (w *wsConn) WriteMessage(b []byte) error {
 	return w.conn.WriteMessage(websocket.TextMessage, b)
+}
+
+func (w *wsConn) SetReadLimit(limit int) {
+	w.conn.SetReadLimit(int64(limit))
 }
 
 func (w *wsConn) SetWriteDeadline(t time.Time) error {

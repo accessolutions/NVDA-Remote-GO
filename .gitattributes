@@ -1,1 +1,3 @@
 *.pem binary
+# Executed by Linux, including after a "git archive" made on Windows.
+*.sh text eol=lf

@@ -27,9 +27,75 @@ func mustLoadHistoryLocation() *time.Location {
 	return location
 }
 
+// adminHistoryRetention is how long connections and resource samples are kept.
+// Two full years keep the yearly view meaningful while bounding the file.
+const adminHistoryRetention = 2 * 366 * 24 * time.Hour
+
 type adminHistoryStore struct {
-	db       *sql.DB
+	db       *sql.DB // Writes, through a single connection.
+	reader   *sql.DB // Reads for the pages, which must not delay the writes.
 	location *time.Location
+
+	// Connection events are written by one goroutine, in order. The relay only
+	// queues them, so that a slow disk or a long read never holds a client.
+	queueMu   sync.Mutex
+	queue     []func()
+	queueBusy bool
+	idle      *sync.Cond
+}
+
+// enqueue schedules a write. It never blocks.
+func (s *adminHistoryStore) enqueue(write func()) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.queue = append(s.queue, write)
+	if !s.queueBusy {
+		s.queueBusy = true
+		go s.drainQueue()
+	}
+}
+
+func (s *adminHistoryStore) drainQueue() {
+	for {
+		s.queueMu.Lock()
+		if len(s.queue) == 0 {
+			s.queueBusy = false
+			s.idle.Broadcast()
+			s.queueMu.Unlock()
+			return
+		}
+		write := s.queue[0]
+		s.queue[0] = nil
+		s.queue = s.queue[1:]
+		s.queueMu.Unlock()
+		write()
+	}
+}
+
+// flush waits until every scheduled write is done.
+func (s *adminHistoryStore) flush() {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	for s.queueBusy {
+		s.idle.Wait()
+	}
+}
+
+func (s *adminHistoryStore) close() {
+	s.flush()
+	_ = s.reader.Close()
+	_ = s.db.Close()
+}
+
+// stopAdminHistory writes what is still waiting and closes the database.
+func stopAdminHistory() {
+	adminHistoryState.Lock()
+	store := adminHistoryState.store
+	adminHistoryState.store = nil
+	adminHistoryState.Unlock()
+	if store != nil {
+		store.close()
+	}
 }
 
 var adminHistoryState struct {
@@ -198,14 +264,43 @@ CREATE TABLE IF NOT EXISTS blocked_channels (
 	}
 	_ = os.Chmod(path, 0o600)
 
-	return &adminHistoryStore{db: db, location: historyLocation}, nil
+	// WAL journaling lets these connections read while the other one writes.
+	reader, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=query_only(1)")
+	if err != nil {
+		return closeWithError(err)
+	}
+	reader.SetMaxOpenConns(2)
+
+	store := &adminHistoryStore{db: db, reader: reader, location: historyLocation}
+	store.idle = sync.NewCond(&store.queueMu)
+	return store, nil
 }
 
 func (s *adminHistoryStore) sampleLoop() {
 	ticker := time.NewTicker(adminHistorySampleInterval)
 	defer ticker.Stop()
+	s.purge(time.Now())
+	lastPurge := time.Now()
 	for range ticker.C {
+		if currentAdminHistory() != s {
+			return
+		}
 		s.sampleNow()
+		if time.Since(lastPurge) > 24*time.Hour {
+			lastPurge = time.Now()
+			s.purge(lastPurge)
+		}
+	}
+}
+
+// purge forgets what is older than the retention period.
+func (s *adminHistoryStore) purge(now time.Time) {
+	limit := now.Add(-adminHistoryRetention).UTC().UnixNano()
+	if _, err := s.db.Exec("DELETE FROM resource_samples WHERE sampled_at < ?", limit); err != nil {
+		Log(LOG_INFO, "Warning: unable to purge the old resource samples: "+err.Error())
+	}
+	if _, err := s.db.Exec("DELETE FROM connection_history WHERE started_at < ? AND ended_at IS NOT NULL", limit); err != nil {
+		Log(LOG_INFO, "Warning: unable to purge the old connections: "+err.Error())
 	}
 }
 
@@ -235,28 +330,38 @@ VALUES (?, ?, ?, ?, ?)`,
 	}
 }
 
+// historyDetails reads what the history keeps about a client.
+func historyDetails(c *Client) (ctype, channel string) {
+	c.Lock()
+	defer c.Unlock()
+	if c.c != nil {
+		channel = c.c.name
+	}
+	return c.connectionType, channel
+}
+
 func recordHistoryConnection(c *Client) {
 	store := currentAdminHistory()
 	if store == nil {
 		return
 	}
-	started := c.GetConnectedAt().UTC()
-	result, err := store.db.Exec(`
+	clientID, ip, started := c.GetID(), c.GetIP(), c.GetConnectedAt().UTC()
+	store.enqueue(func() {
+		result, err := store.db.Exec(`
 INSERT INTO connection_history
 	(client_id, ip, connection_type, channel, started_at)
-VALUES (?, ?, ?, ?, ?)`,
-		c.GetID(), c.GetIP(), c.GetConnectionType(), "", started.UnixNano())
-	if err != nil {
-		Log(LOG_DEBUG, "Unable to store administration connection start: "+err.Error())
-		return
-	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return
-	}
-	c.Lock()
-	c.historyID = id
-	c.Unlock()
+VALUES (?, ?, '', '', ?)`, clientID, ip, started.UnixNano())
+		if err != nil {
+			Log(LOG_DEBUG, "Unable to store administration connection start: "+err.Error())
+			return
+		}
+		id, err := result.LastInsertId()
+		if err != nil {
+			return
+		}
+		// Only the queued writes use this identifier, and they run one by one.
+		c.historyID = id
+	})
 }
 
 func updateHistoryClient(c *Client) {
@@ -264,23 +369,18 @@ func updateHistoryClient(c *Client) {
 	if store == nil {
 		return
 	}
-	c.Lock()
-	id := c.historyID
-	ctype := c.connectionType
-	channel := ""
-	if c.c != nil {
-		channel = c.c.name
-	}
-	c.Unlock()
-	if id == 0 {
-		return
-	}
-	if _, err := store.db.Exec(`
+	ctype, channel := historyDetails(c)
+	store.enqueue(func() {
+		if c.historyID == 0 {
+			return
+		}
+		if _, err := store.db.Exec(`
 UPDATE connection_history
 SET connection_type = ?, channel = ?
-WHERE id = ? AND ended_at IS NULL`, ctype, channel, id); err != nil {
-		Log(LOG_DEBUG, "Unable to update administration connection details: "+err.Error())
-	}
+WHERE id = ? AND ended_at IS NULL`, ctype, channel, c.historyID); err != nil {
+			Log(LOG_DEBUG, "Unable to update administration connection details: "+err.Error())
+		}
+	})
 }
 
 func finishHistoryConnection(c *Client) {
@@ -288,23 +388,19 @@ func finishHistoryConnection(c *Client) {
 	if store == nil {
 		return
 	}
-	c.Lock()
-	id := c.historyID
-	ctype := c.connectionType
-	channel := ""
-	if c.c != nil {
-		channel = c.c.name
-	}
-	c.Unlock()
-	if id == 0 {
-		return
-	}
-	if _, err := store.db.Exec(`
+	ctype, channel := historyDetails(c)
+	ended := time.Now().UTC()
+	store.enqueue(func() {
+		if c.historyID == 0 {
+			return
+		}
+		if _, err := store.db.Exec(`
 UPDATE connection_history
 SET ended_at = ?, connection_type = ?, channel = ?
-WHERE id = ? AND ended_at IS NULL`, time.Now().UTC().UnixNano(), ctype, channel, id); err != nil {
-		Log(LOG_DEBUG, "Unable to store administration connection end: "+err.Error())
-	}
+WHERE id = ? AND ended_at IS NULL`, ended.UnixNano(), ctype, channel, c.historyID); err != nil {
+			Log(LOG_DEBUG, "Unable to store administration connection end: "+err.Error())
+		}
+	})
 }
 
 type historyConnection struct {
@@ -338,7 +434,7 @@ func (s *adminHistoryStore) loadConnections(start, end *time.Time) ([]historyCon
 		args = append(args, end.UTC().UnixNano(), start.UTC().UnixNano())
 	}
 	query += ` ORDER BY started_at DESC`
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.reader.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +472,7 @@ func (s *adminHistoryStore) loadSamples(start, end *time.Time) ([]historySample,
 		args = append(args, start.UTC().UnixNano(), end.UTC().UnixNano())
 	}
 	query += ` ORDER BY sampled_at ASC`
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.reader.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

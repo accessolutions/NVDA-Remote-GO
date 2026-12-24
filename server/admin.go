@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"html"
 	"net/http"
 	"os"
@@ -36,6 +37,9 @@ var (
 // adminMinPasswordLen is the minimum length accepted for the admin password.
 const adminMinPasswordLen = 8
 
+// adminMaxPasswordLen is the longest password bcrypt accepts, in bytes.
+const adminMaxPasswordLen = 72
+
 // adminPasswordHash holds the current bcrypt hash of the admin password, or an
 // empty slice when no password has been defined yet (first-run state).
 var (
@@ -59,45 +63,54 @@ func adminPasswordDefined() bool {
 }
 
 // loadAdminPassword loads the stored bcrypt hash from adminPasswordFile, if any.
-// A missing file simply means the password has not been defined yet.
-func loadAdminPassword() {
+// A missing file means the password has not been defined yet. Anything else wrong
+// with the file is an error: taking it for a first run would refuse every client
+// and offer the choice of a new password to whoever comes first.
+func loadAdminPassword() error {
 	if adminPasswordFile == "" {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(adminPasswordFile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			Log(LOG_INFO, "Warning: unable to read admin password file "+adminPasswordFile+": "+err.Error())
-		}
-		return
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	hash := strings.TrimSpace(string(data))
-	if hash == "" {
-		return
+	if err != nil {
+		return err
+	}
+	hash := []byte(strings.TrimSpace(string(data)))
+	if _, err := bcrypt.Cost(hash); err != nil {
+		return errors.New("the file " + adminPasswordFile + " does not hold a valid password hash; restore it, or delete it to define a new password: " + err.Error())
 	}
 	adminPasswordMu.Lock()
-	adminPasswordHash = []byte(hash)
+	adminPasswordHash = hash
 	adminPasswordMu.Unlock()
+	return nil
 }
 
 // setAdminPassword hashes and stores the given password, persisting it to disk
-// when adminPasswordFile is configured.
+// when adminPasswordFile is configured. The password only takes effect once it is
+// safely stored.
 func setAdminPassword(password string) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
 	adminPasswordMu.Lock()
-	adminPasswordHash = hash
-	adminPasswordMu.Unlock()
+	defer adminPasswordMu.Unlock()
+	if len(adminPasswordHash) > 0 {
+		return errAdminPasswordDefined
+	}
 	if adminPasswordFile != "" {
-		if err := os.WriteFile(adminPasswordFile, append(hash, '\n'), 0o600); err != nil {
+		if err := writeFileAtomic(adminPasswordFile, append(append([]byte(nil), hash...), '\n'), 0o600); err != nil {
 			Log(LOG_INFO, "Warning: unable to write admin password file "+adminPasswordFile+": "+err.Error())
 			return err
 		}
 	}
+	adminPasswordHash = hash
 	return nil
 }
+
+var errAdminPasswordDefined = errors.New("the administration password is already defined")
 
 // adminSessions stores active session tokens together with their expiry time.
 var (
@@ -540,7 +553,6 @@ func registerAdminRoutes(mux *http.ServeMux) {
 	if !AdminEnabled() {
 		return
 	}
-	loadAdminPassword()
 	startAdminHistory()
 	base := adminPath
 	mux.HandleFunc(base, handleAdminDashboard)
@@ -588,6 +600,13 @@ func adminActionAuthorized(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// parseAdminForm reads the small forms of the dashboard, bounding what an
+// anonymous visitor can send.
+func parseAdminForm(w http.ResponseWriter, r *http.Request) bool {
+	defer limitRequestBody(w, r, 64<<10)()
+	return r.ParseForm() == nil
+}
+
 func writeAdminJSON(w http.ResponseWriter, status int, value interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -600,7 +619,7 @@ func handleAdminBlockClient(w http.ResponseWriter, r *http.Request) {
 	if !adminActionAuthorized(w, r) {
 		return
 	}
-	if err := r.ParseForm(); err != nil {
+	if !parseAdminForm(w, r) {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]string{"error": "Requête invalide."})
 		return
 	}
@@ -633,7 +652,7 @@ func handleAdminUnblockClient(w http.ResponseWriter, r *http.Request) {
 	if !adminActionAuthorized(w, r) {
 		return
 	}
-	if err := r.ParseForm(); err != nil {
+	if !parseAdminForm(w, r) {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]string{"error": "Requête invalide."})
 		return
 	}
@@ -680,12 +699,18 @@ func handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if err := r.ParseForm(); err != nil {
+		if !parseAdminForm(w, r) {
 			http.Error(w, "Bad request", http.StatusBadRequest)
 			return
 		}
 		password := r.PostFormValue("password")
 		confirm := r.PostFormValue("confirm")
+		if len(password) > adminMaxPasswordLen {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(adminSetupHTML("Le mot de passe est trop long (" + strconv.Itoa(adminMaxPasswordLen) + " octets au maximum).")))
+			return
+		}
 		if len(password) < adminMinPasswordLen {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
@@ -733,13 +758,17 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if err := r.ParseForm(); err != nil {
+		if !parseAdminForm(w, r) {
 			http.Error(w, "Bad request", http.StatusBadRequest)
 			return
 		}
 		user := r.PostFormValue("username")
 		password := r.PostFormValue("password")
-		if checkAdminCredentials(user, password) {
+		valid, answered := checkAdminLogin(w, r, user, password)
+		if answered {
+			return
+		}
+		if valid {
 			token, err := createAdminSession()
 			if err != nil {
 				http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -759,7 +788,7 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(adminLoginHTML(true)))
+		w.Write([]byte(adminLoginHTML("Identifiants incorrects.")))
 		return
 	}
 	if adminRequestAuthorized(r) {
@@ -768,7 +797,7 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(adminLoginHTML(false)))
+	w.Write([]byte(adminLoginHTML("")))
 }
 
 func handleAdminLogout(w http.ResponseWriter, r *http.Request) {
@@ -837,10 +866,10 @@ func handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func adminLoginHTML(failed bool) string {
+func adminLoginHTML(errMsg string) string {
 	errBlock := ""
-	if failed {
-		errBlock = `<p class="error" role="alert">Identifiants incorrects.</p>`
+	if errMsg != "" {
+		errBlock = `<p class="error" role="alert">` + html.EscapeString(errMsg) + `</p>`
 	}
 	return `<!DOCTYPE html>
 <html lang="fr">
@@ -1004,58 +1033,66 @@ h2{font-size:1.1rem;margin:2rem 0 .5rem}
 </table>
 <p class="updated">Dernière mise à jour : <span id="updated">-</span></p>
 <script>
-function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
 function roleClass(r){return r==='master'?'role-master':(r==='slave'?'role-slave':'muted');}
 var pending={};
 function setStatus(msg,isError){var p=document.getElementById('status');p.textContent=msg||'';p.className='status'+(isError?' error':'');}
+function setText(el,text){text=text==null?'':String(text);if(el.textContent!==text){el.textContent=text;}}
+function setAttr(el,name,value){value=String(value);if(el.getAttribute(name)!==value){el.setAttribute(name,value);}}
+// Met le tableau à jour sur place : une ligne gardée reste le même élément, pour
+// que le focus et la position de lecture ne se perdent pas à chaque actualisation.
+// Les valeurs ne passent que par textContent et setAttribute, jamais par du HTML.
+function sync(body,items,columns,emptyText,keyOf,fill){
+	var rows={},i;
+	for(i=body.rows.length-1;i>=0;i--){
+		var old=body.rows[i];
+		if(old.rowKey===undefined){body.removeChild(old);}else{rows[old.rowKey]=old;}
+	}
+	var wanted={};
+	for(i=0;i<items.length;i++){wanted['k'+keyOf(items[i])]=true;}
+	for(var k in rows){if(!wanted[k]){body.removeChild(rows[k]);}}
+	var next=body.rows[0]||null;
+	for(i=0;i<items.length;i++){
+		var key='k'+keyOf(items[i]),tr=rows[key];
+		if(!tr){
+			tr=document.createElement('tr');tr.rowKey=key;
+			for(var c=0;c<columns;c++){tr.appendChild(document.createElement('td'));}
+			var b=document.createElement('button');b.type='button';tr.cells[columns-1].appendChild(b);
+			body.insertBefore(tr,next);
+		}else if(tr===next){next=tr.nextElementSibling;}
+		else{body.insertBefore(tr,next);}
+		fill(tr,items[i],tr.cells[columns-1].firstChild);
+	}
+	if(items.length===0){
+		var e=document.createElement('tr'),td=document.createElement('td');
+		td.colSpan=columns;td.className='muted';td.textContent=emptyText;e.appendChild(td);body.appendChild(e);
+	}
+}
+function fillClient(tr,c,btn){
+	setAttr(tr,'class',c.duplicate?'duplicate-row':'');
+	var v=[c.id+(c.duplicate?' (doublon probable)':''),c.ip,c.location,c.port,c.protocol,c.role,c.channel,c.connected_at,c.uptime,c.last_received];
+	for(var i=0;i<v.length;i++){setText(tr.cells[i],v[i]);}
+	setAttr(tr.cells[0],'class',c.duplicate?'duplicate':'');
+	setAttr(tr.cells[5],'class',roleClass(c.role));
+	setAttr(btn,'class','action block');setAttr(btn,'data-action','block');
+	setAttr(btn,'data-id',c.id);setAttr(btn,'data-ip',c.ip);setAttr(btn,'data-channel',c.channel);
+	setAttr(btn,'aria-label','Désactiver la connexion '+c.id+' depuis '+c.ip+(c.channel?' sur la clé '+c.channel:' (aucune clé)'));
+	btn.disabled=!!pending['block:'+c.id];setText(btn,'Désactiver');
+}
+function fillBlocked(tr,b,btn){
+	var v=[b.ip,b.channel,b.location,b.client_id,b.blocked_at];
+	for(var i=0;i<v.length;i++){setText(tr.cells[i],v[i]);}
+	setAttr(btn,'class','action unblock');setAttr(btn,'data-action','unblock');
+	setAttr(btn,'data-ip',b.ip);setAttr(btn,'data-channel',b.channel);
+	setAttr(btn,'aria-label','Activer de nouveau la machine '+b.ip+' sur la clé '+b.channel);
+	btn.disabled=!!pending['unblock:'+b.ip+'|'+b.channel];setText(btn,'Activer');
+}
 function render(d){
-	document.getElementById('stat-connected').textContent=d.connected;
-	document.getElementById('stat-mem').textContent=d.mem_used_ok?(d.mem_used_pct.toFixed(1)+' %'):'indisponible';
-	document.getElementById('stat-cpu').textContent=d.cpu_ok?(d.cpu_pct.toFixed(1)+' %'):'indisponible';
-	document.getElementById('updated').textContent=d.timestamp;
-	var tb=document.getElementById('clients');
-	if(!d.clients||d.clients.length===0){tb.innerHTML='<tr><td colspan="11" class="muted">Aucune connexion active.</td></tr>';}
-	else{
-		var rows='';
-		for(var i=0;i<d.clients.length;i++){
-			var c=d.clients[i];
-			var busy=pending['block:'+c.id]?' disabled':'';
-			var dup=c.duplicate?' <span class="duplicate">(doublon probable)</span>':'';
-			rows+='<tr'+(c.duplicate?' class="duplicate-row"':'')+'>'+
-				'<td>'+esc(c.id)+dup+'</td>'+
-				'<td>'+esc(c.ip)+'</td>'+
-				'<td>'+esc(c.location)+'</td>'+
-				'<td>'+esc(c.port)+'</td>'+
-				'<td>'+esc(c.protocol)+'</td>'+
-				'<td class="'+roleClass(c.role)+'">'+esc(c.role)+'</td>'+
-				'<td>'+esc(c.channel)+'</td>'+
-				'<td>'+esc(c.connected_at)+'</td>'+
-				'<td>'+esc(c.uptime)+'</td>'+
-				'<td>'+esc(c.last_received)+'</td>'+
-				'<td><button type="button" class="action block" data-action="block" data-id="'+esc(c.id)+'" data-ip="'+esc(c.ip)+'" data-channel="'+esc(c.channel)+'" aria-label="Désactiver la connexion '+esc(c.id)+' depuis '+esc(c.ip)+(c.channel?' sur la clé '+esc(c.channel):' (aucune clé)')+'"'+busy+'>Désactiver</button></td>'+
-			'</tr>';
-		}
-		tb.innerHTML=rows;
-	}
-	var bb=document.getElementById('blocked');
-	if(!d.blocked||d.blocked.length===0){bb.innerHTML='<tr><td colspan="6" class="muted">Aucune machine bloquée.</td></tr>';}
-	else{
-		var brows='';
-		for(var j=0;j<d.blocked.length;j++){
-			var b=d.blocked[j];
-			var bkey=b.ip+'|'+b.channel;
-			var bbusy=pending['unblock:'+bkey]?' disabled':'';
-			brows+='<tr>'+
-				'<td>'+esc(b.ip)+'</td>'+
-				'<td>'+esc(b.channel)+'</td>'+
-				'<td>'+esc(b.location)+'</td>'+
-				'<td>'+esc(b.client_id)+'</td>'+
-				'<td>'+esc(b.blocked_at)+'</td>'+
-				'<td><button type="button" class="action unblock" data-action="unblock" data-ip="'+esc(b.ip)+'" data-channel="'+esc(b.channel)+'" aria-label="Activer de nouveau la machine '+esc(b.ip)+' sur la clé '+esc(b.channel)+'"'+bbusy+'>Activer</button></td>'+
-			'</tr>';
-		}
-		bb.innerHTML=brows;
-	}
+	setText(document.getElementById('stat-connected'),d.connected);
+	setText(document.getElementById('stat-mem'),d.mem_used_ok?(d.mem_used_pct.toFixed(1)+' %'):'indisponible');
+	setText(document.getElementById('stat-cpu'),d.cpu_ok?(d.cpu_pct.toFixed(1)+' %'):'indisponible');
+	setText(document.getElementById('updated'),d.timestamp);
+	sync(document.getElementById('clients'),d.clients||[],11,'Aucune connexion active.',function(c){return c.id;},fillClient);
+	sync(document.getElementById('blocked'),d.blocked||[],6,'Aucune machine bloquée.',function(b){return b.ip+'|'+b.channel;},fillBlocked);
 }
 function act(action,key,body){
 	if(pending[action+':'+key]){return;}

@@ -78,6 +78,16 @@ $ ./build-static.sh
 Installing musl libc is beyond the scope of this document, and is specific to your Linux distribution.
 
 
+## Reliability limits
+
+The server protects itself, and the other clients, from a connection which misbehaves:
+
+- A client which reads too slowly is disconnected once 4096 messages or 32 MiB are waiting for it. It never delays the other clients of its channel.
+- A connection has 10 seconds to complete the TLS handshake, then 60 seconds to join a channel.
+- A message is limited to 256 KiB before joining a channel, and 64 MiB afterwards. The HTTPS relay has its own limits, set by the `-http-max-*` parameters.
+- The server starts with all of its listeners or not at all: if one port is already in use, it exits with an error. Run it under a supervisor, such as systemd or Docker with a restart policy, so that it is started again.
+
+
 ## Docker
 
 Thanks to a feature request in [issue 1,](https://github.com/tech10/nvdaRemoteServer/issues/1) a Dockerfile has been added. Automatically built and published images with GitHub actions are currently placed on the GitHub Container Registry, a service that is in public beta. As such, this service is subject to change until it's announced as stable. I don't anticipate many changes to the service, so everything ought to continue working as is.
@@ -87,10 +97,10 @@ All example commands expose the host networking to the docker image, which is th
 By default, the docker image will contain the certificate within the GitHub repository, and utalize it. This will prevent entropy difficulties on systems that may not be able to generate their own certificates quickly. This can be altered by the user at the run time of the Docker image. Presuming your image is tagged nvdaremoteserver, here is a sample command.
 
 ```console
-$ docker run --network host nvdaremoteserver /nvdaRemoteServer
+$ docker run --network host -v nvdaremote-data:/data nvdaremoteserver /nvdaRemoteServer -ws-address :443 -admin-password-file /data/admin.hash
 ```
 
-This will run the Docker image with no parameters, allowing the server to choose its own defaults. This will prevent it from automatically using the included certificate within the git repository. To use the included certificate, you can use the minimal examples below.
+This will run the Docker image with the two parameters every installation needs, a WebSocket listener for the administration dashboard and a file for its password, and let the server choose its own defaults for the rest. The `nvdaremote-data` volume keeps the password, the history and the blocked addresses when the container is replaced. This will prevent it from automatically using the included certificate within the git repository. To use the included certificate, you can use the minimal examples below.
 
 
 ### Downloading the Docker image
@@ -101,7 +111,7 @@ The automatically built images are [located here.](https://github.com/users/tech
 
 ```console
 $ docker pull ghcr.io/tech10/nvdaremoteserver-docker:latest
-$ docker run --network host ghcr.io/tech10/nvdaremoteserver-docker:latest
+$ docker run --network host -v nvdaremote-data:/data ghcr.io/tech10/nvdaremoteserver-docker:latest
 ```
 
 
@@ -111,7 +121,7 @@ Images are available on [Docker Hub.](https://hub.docker.com) They are not autom
 
 ```console
 $ docker pull tech10/nvdaremoteserver
-$ docker run --network host tech10/nvdaremoteserver
+$ docker run --network host -v nvdaremote-data:/data tech10/nvdaremoteserver
 ```
 
 
@@ -124,7 +134,7 @@ $ git clone https://github.com/tech10/nvdaRemoteServer
 $ cd ./nvdaRemoteServer
 $ ./update-cert.sh
 $ docker build -t nvdaremoteserver-docker .
-$ docker run --network host nvdaremoteserver-docker
+$ docker run --network host -v nvdaremote-data:/data nvdaremoteserver-docker
 ```
 
 
@@ -306,7 +316,7 @@ This is the path to the SSL certificate the program will use to communicate secu
 
 #### `-key-file`
 
-This is the path to the SSL key. Both the certificate and key file need to exist and be accessible by the program, or the program will fall back to generating its own certificate.
+This is the path to the SSL key. Both the certificate and key file need to exist and be accessible by the program, or the program will refuse to start. It only generates its own certificate when these parameters are left empty.
 
 
 ##### Note about the cert and key files
@@ -423,7 +433,9 @@ By default, the server will attempt to launch itself if nothing has caused it to
 
 The web administration dashboard. It is always enabled: the server refuses to start with `-admin=false`, and it requires at least one `-ws-address`, since the dashboard is served by the secure WebSocket listener. It is available at `/admin` by default. The fixed username is `administrator`; the password is defined during the first connection and can be persisted with `-admin-password-file`.
 
-**Until the administrator password has been defined, the server refuses every NVDA Remote connection** on every listener (historic TCP protocol, WebSocket and HTTPS relay). Only the dashboard answers, so that a freshly installed server cannot be used before anyone is able to supervise it. Each refusal is logged at log level 1. Define the password once at `/admin/setup`, and use `-admin-password-file` on a persistent volume so it survives restarts.
+**Until the administrator password has been defined, the server refuses every NVDA Remote connection** on every listener (historic TCP protocol, WebSocket and HTTPS relay). Only the dashboard answers, so that a freshly installed server cannot be used before anyone is able to supervise it. Each refusal is logged at log level 1. Define the password once at `/admin/setup`, and use `-admin-password-file` on a persistent volume so it survives restarts. If that file exists but cannot be read, or does not contain a valid password hash, the server refuses to start instead of asking for a new password. To choose a new password, delete the file and restart the server.
+
+After 10 failed logins from one address, further attempts from that address are refused for up to 15 minutes.
 
 The dashboard lists the active connections with a **Désactiver** button on each row. The button cuts that connection and blocks its IP address **on its channel only**: the same address can no longer join that channel, while other connections from the same address, on other channels, are left untouched and can keep connecting. This matters because several machines behind one NAT share a public address, each with its own channel key. A connection which has not joined a channel yet is only cut, nothing is blocked. Blocks are enforced when a client sends `join`, listed in the **Machines bloquées** section below the table with the address, the channel, the identifier of the connection that was cut and the time, and lifted with **Activer**. They are stored in the administration database (`-admin-data-file`) and survive restarts.
 
@@ -442,8 +454,8 @@ contains the connection sessions, periodic resource measurements and the list
 of addresses blocked from the dashboard. If this
 parameter is empty, the server stores `admin-history.db` next to the admin
 password file, or in the current directory when no password file is used.
-Use a persistent volume when running in Docker. There is no automatic data
-retention limit.
+Use a persistent volume when running in Docker. Sessions and measurements
+older than two years are deleted automatically.
 
 The dashboard's **Historique** link provides three views: daily, monthly and
 yearly. Daily rows open a details page with hourly statistics, connection

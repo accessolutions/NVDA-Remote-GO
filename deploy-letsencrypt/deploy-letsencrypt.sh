@@ -69,6 +69,10 @@ TURN_SECRET_FILE="${TURN_SECRET_FILE:-}"
 # Volumes Docker pour certbot.
 VOL_ETC="${VOL_ETC:-le-etc}"          # /etc/letsencrypt (certificats + config)
 VOL_LIB="${VOL_LIB:-le-lib}"          # /var/lib/letsencrypt (etat interne certbot)
+# Mot de passe d'administration et historique, montes dans /data. Sans ce volume,
+# le mot de passe serait perdu a chaque recreation du conteneur, et le serveur
+# refuserait tous les clients jusqu'a ce qu'il soit defini de nouveau.
+VOL_DATA="${VOL_DATA:-nvdaremote-data}"
 
 CERT="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
 KEY="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
@@ -230,6 +234,10 @@ run_server() {
     if [ -n "${TURN_SECRET_FILE}" ]; then
         secret_mount="-v ${TURN_SECRET_FILE}:${TURN_SECRET_FILE}:ro"
     fi
+    # SERVER_ARGS garde la priorite s'il designe deja ces fichiers.
+    admin_args=""
+    server_arg_enabled admin-password-file || admin_args="-admin-password-file /data/admin.hash"
+    server_arg_enabled admin-data-file || admin_args="${admin_args} -admin-data-file /data/admin-history.db"
     docker rm -f "${SERVER_NAME}" >/dev/null 2>&1 || true
     # shellcheck disable=SC2086
     docker run -d \
@@ -237,9 +245,10 @@ run_server() {
         --restart unless-stopped \
         ${SERVER_PORTS} \
         -v "${VOL_ETC}:/etc/letsencrypt:ro" \
+        -v "${VOL_DATA}:/data" \
         ${secret_mount} \
         "${SERVER_IMAGE}" \
-        /nvdaRemoteServer ${SERVER_ARGS} -cert-file "${CERT}" -key-file "${KEY}"
+        /nvdaRemoteServer ${SERVER_ARGS} ${admin_args} -cert-file "${CERT}" -key-file "${KEY}"
 }
 
 # --- 4. Cron de renouvellement (utilisateur, sans root) -----------------------
@@ -247,7 +256,10 @@ install_cron() {
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
     line="17 3,15 * * * ${SCRIPT_DIR}/renew.sh >> ${HOME}/nvdaremote-renew.log 2>&1"
     log "Installation de la tache cron de renouvellement (2x/jour)"
-    ( crontab -l 2>/dev/null | grep -vF "${SCRIPT_DIR}/renew.sh" ; echo "${line}" ) | crontab -
+    # grep echoue quand il ne reste aucune ligne ; avec "set -e", cela arretait le
+    # sous-shell avant l'ajout et laissait une crontab vide.
+    ( crontab -l 2>/dev/null | grep -vF "${SCRIPT_DIR}/renew.sh" || true ; echo "${line}" ) | crontab -
+    crontab -l | grep -qF "${line}" || { echo "ERREUR : la tache de renouvellement n'a pas ete installee." >&2; exit 1; }
     echo "    ${line}"
 }
 
