@@ -708,7 +708,7 @@ func handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		if len(password) > adminMaxPasswordLen {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(adminSetupHTML("Le mot de passe est trop long (" + strconv.Itoa(adminMaxPasswordLen) + " octets au maximum).")))
+			_, _ = w.Write([]byte(adminSetupHTML("Le mot de passe est trop long (" + strconv.Itoa(adminMaxPasswordLen) + " octets au maximum).")))
 			return
 		}
 		if len(password) < adminMinPasswordLen {
@@ -788,7 +788,7 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(adminLoginHTML("Identifiants incorrects.")))
+		_, _ = w.Write([]byte(adminLoginHTML("Identifiants incorrects.")))
 		return
 	}
 	if adminRequestAuthorized(r) {
@@ -797,7 +797,7 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(adminLoginHTML("")))
+	_, _ = w.Write([]byte(adminLoginHTML("")))
 }
 
 func handleAdminLogout(w http.ResponseWriter, r *http.Request) {
