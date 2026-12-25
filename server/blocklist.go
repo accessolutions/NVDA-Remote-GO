@@ -155,7 +155,7 @@ func replaceBlockList(entries []blockedClient) {
 // considered installed and accepts nobody, so that a freshly deployed relay
 // cannot be used before anyone is able to supervise it. Blocks decided from the
 // dashboard are checked later, by joinRefusal, once the channel is known.
-func connectionRefusal(ip string) string {
+func connectionRefusal(_ string) string {
 	if AdminEnabled() && !adminPasswordDefined() {
 		return "the administration password has not been defined yet"
 	}

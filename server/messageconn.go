@@ -49,10 +49,6 @@ const maxGroupBytes = 32 << 10
 
 var errMessageTooLarge = errors.New("the message exceeds the size limit")
 
-func newRawConn(conn net.Conn, terminator byte) *rawConn {
-	return newRawConnWithReader(conn, nil, terminator)
-}
-
 // newRawConnWithReader builds a rawConn around a buffered reader that may
 // already hold bytes read from the connection, such as the bytes consumed while
 // detecting which protocol the client speaks. Passing the very same reader is

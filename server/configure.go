@@ -83,6 +83,7 @@ var (
 	pidfile string
 )
 
+//nolint:gocyclo // One long but linear list of settings.
 func Configure() error {
 	PID = os.Getpid()
 	PID_STR = strconv.Itoa(PID)

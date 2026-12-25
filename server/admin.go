@@ -432,16 +432,6 @@ func systemCPUPct() (float64, bool) {
 	return systemPct, ok
 }
 
-// processCPUPct returns the CPU percentage used by this server process. The
-// value is expressed like the value shown by common process monitors: 100% is
-// one fully used CPU core and a process can therefore exceed 100% on a
-// multi-core machine. The second return value is false when the metric is
-// unavailable.
-func processCPUPct() (float64, bool) {
-	_, processPct, ok := cpuMetrics()
-	return processPct, ok
-}
-
 // cpuMetrics returns cached system-wide and process CPU percentages. Both
 // values are sampled together so the historical metrics use the same interval.
 func cpuMetrics() (float64, float64, bool) {
@@ -695,7 +685,7 @@ func handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(strings.ReplaceAll(adminDashboardHTML, "ADMINPATH", html.EscapeString(adminPath))))
+	_, _ = w.Write([]byte(strings.ReplaceAll(adminDashboardHTML, "ADMINPATH", html.EscapeString(adminPath))))
 }
 
 func handleAdminSetup(w http.ResponseWriter, r *http.Request) {
@@ -720,19 +710,19 @@ func handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		if len(password) < adminMinPasswordLen {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(adminSetupHTML("Le mot de passe doit contenir au moins " + strconv.Itoa(adminMinPasswordLen) + " caractères.")))
+			_, _ = w.Write([]byte(adminSetupHTML("Le mot de passe doit contenir au moins " + strconv.Itoa(adminMinPasswordLen) + " caractères.")))
 			return
 		}
 		if password != confirm {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(adminSetupHTML("Les deux mots de passe ne correspondent pas.")))
+			_, _ = w.Write([]byte(adminSetupHTML("Les deux mots de passe ne correspondent pas.")))
 			return
 		}
 		if err := setAdminPassword(password); err != nil {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte(adminSetupHTML("Impossible d'enregistrer le mot de passe. Consultez les journaux du serveur.")))
+			_, _ = w.Write([]byte(adminSetupHTML("Impossible d'enregistrer le mot de passe. Consultez les journaux du serveur.")))
 			return
 		}
 		token, err := createAdminSession()
@@ -754,7 +744,7 @@ func handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(adminSetupHTML("")))
+	_, _ = w.Write([]byte(adminSetupHTML("")))
 }
 
 func handleAdminLogin(w http.ResponseWriter, r *http.Request) {

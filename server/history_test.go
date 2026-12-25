@@ -155,6 +155,7 @@ func aggregateHistory(view string, connections []historyConnection, samples []hi
 	return result
 }
 
+//nolint:gocyclo // Compares every field of every period.
 func TestStoredTotalsMatchTheRawData(t *testing.T) {
 	store, err := openAdminHistory(filepath.Join(t.TempDir(), "history.db"))
 	if err != nil {
@@ -249,12 +250,12 @@ func TestStoredTotalsMatchTheRawData(t *testing.T) {
 	if len(before) != len(after) || before[0].TotalConnections != after[0].TotalConnections {
 		t.Fatal("the purge changed the totals")
 	}
-	var hidden, clear int
-	if err := store.reader.QueryRow(`SELECT count(*) FILTER (WHERE channel = '…67'), count(*) FILTER (WHERE channel = '1234567') FROM connection_history`).Scan(&hidden, &clear); err != nil {
+	var hidden, kept int
+	if err := store.reader.QueryRow(`SELECT count(*) FILTER (WHERE channel = '…67'), count(*) FILTER (WHERE channel = '1234567') FROM connection_history`).Scan(&hidden, &kept); err != nil {
 		t.Fatal(err)
 	}
-	if hidden == 0 || clear == 0 || hidden+clear != 3000 {
-		t.Fatalf("%d keys hidden, %d kept", hidden, clear)
+	if hidden == 0 || kept == 0 || hidden+kept != 3000 {
+		t.Fatalf("%d keys hidden, %d kept", hidden, kept)
 	}
 	// A restart closes the connections left open.
 	if _, err := store.db.Exec("UPDATE connection_history SET ended_at = started_at WHERE ended_at IS NULL"); err != nil {

@@ -222,7 +222,10 @@ func (l *sniListener) route(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	reader := sniReaders.Get().(*bufio.Reader)
+	reader, ok := sniReaders.Get().(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReaderSize(nil, sniPeekSize)
+	}
 	reader.Reset(conn)
 	defer func() {
 		reader.Reset(nil)

@@ -20,7 +20,6 @@ var (
 	errHTTPPendingLimit    = errors.New("http pending message limit exceeded")
 	errHTTPMessageTooLarge = errors.New("http message too large")
 	errHTTPPollActive      = errors.New("http poll already active")
-	errHTTPSequenceInvalid = errors.New("invalid HTTP message sequence")
 )
 
 type httpRelayConfig struct {
