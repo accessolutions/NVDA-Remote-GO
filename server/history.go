@@ -332,10 +332,12 @@ func (s *adminHistoryStore) purge(now time.Time) {
 		Log(LOG_INFO, "Warning: unable to prepare the history totals: "+err.Error())
 		return
 	}
-	// The last two characters are enough to tell the connections of a day apart.
+	// A key still in use stays readable, however old the connection. Of the others,
+	// the last two characters are enough to tell the connections of a day apart.
 	if _, err := s.db.Exec(`
 UPDATE connection_history SET channel = '…' || substr(channel, -2)
-WHERE started_at < ? AND ended_at IS NOT NULL AND channel <> '' AND substr(channel, 1, 1) <> '…'`,
+WHERE started_at < ?1 AND ended_at < ?1 AND channel <> '' AND substr(channel, 1, 1) <> '…'
+	AND channel NOT IN (SELECT channel FROM connection_history WHERE ended_at IS NULL OR ended_at >= ?1)`,
 		now.Add(-historyKeyRetention).UTC().UnixNano()); err != nil {
 		Log(LOG_INFO, "Warning: unable to hide the old keys: "+err.Error())
 	}

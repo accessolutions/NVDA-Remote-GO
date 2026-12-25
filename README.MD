@@ -462,8 +462,9 @@ of addresses blocked from the dashboard. If this
 parameter is empty, the server stores `admin-history.db` next to the admin
 password file, or in the current directory when no password file is used.
 Use a persistent volume when running in Docker. Sessions and measurements
-older than two years are deleted automatically. After 90 days, only the last two
-characters of the keys are kept.
+older than two years are deleted automatically. A key which nobody has
+used for 90 days is hidden, except for its last two characters. A key still in
+use stays readable in the whole history.
 
 The dashboard's **Historique** link provides three views: daily, monthly and
 yearly. Daily rows open a details page with hourly statistics, connection

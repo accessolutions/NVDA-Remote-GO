@@ -187,7 +187,7 @@ func TestStoredTotalsMatchTheRawData(t *testing.T) {
 		if i%90 == 0 {
 			ip = ""
 		}
-		if _, err := tx.Exec(`INSERT INTO connection_history (client_id, ip, channel, started_at, ended_at) VALUES (?, ?, '1234567', ?, ?)`, i, ip, started.UnixNano(), ended); err != nil {
+		if _, err := tx.Exec(`INSERT INTO connection_history (client_id, ip, channel, started_at, ended_at) VALUES (?, ?, ?, ?, ?)`, i, ip, fmt.Sprintf("%d-67", i), started.UnixNano(), ended); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -251,7 +251,7 @@ func TestStoredTotalsMatchTheRawData(t *testing.T) {
 		t.Fatal("the purge changed the totals")
 	}
 	var hidden, kept int
-	if err := store.reader.QueryRow(`SELECT count(*) FILTER (WHERE channel = '…67'), count(*) FILTER (WHERE channel = '1234567') FROM connection_history`).Scan(&hidden, &kept); err != nil {
+	if err := store.reader.QueryRow(`SELECT count(*) FILTER (WHERE channel = '…67'), count(*) FILTER (WHERE channel LIKE '%-67') FROM connection_history`).Scan(&hidden, &kept); err != nil {
 		t.Fatal(err)
 	}
 	if hidden == 0 || kept == 0 || hidden+kept != 3000 {
@@ -265,5 +265,42 @@ func TestStoredTotalsMatchTheRawData(t *testing.T) {
 	left, err := store.periodsAt("day", now.Add(adminHistoryRetention+400*24*time.Hour))
 	if err != nil || len(left) > 5 {
 		t.Fatalf("%d days left after the retention, %v", len(left), err)
+	}
+}
+
+func TestOnlyUnusedKeysAreHidden(t *testing.T) {
+	store, err := openAdminHistory(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	now := time.Now()
+	day := 24 * time.Hour
+	add := func(channel string, started, ended time.Duration) {
+		t.Helper()
+		var end any
+		if ended >= 0 {
+			end = now.Add(-ended).UnixNano()
+		}
+		if _, err := store.db.Exec("INSERT INTO connection_history (client_id, ip, channel, started_at, ended_at) VALUES (1, '192.0.2.1', ?, ?, ?)",
+			channel, now.Add(-started).UnixNano(), end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("recent-key", 200*day, 199*day)
+	add("recent-key", 89*day, 89*day)
+	add("connected-key", 300*day, 299*day)
+	add("connected-key", 100*day, -1)
+	add("unused-key-42", 200*day, 199*day)
+	add("unused-key-42", 91*day, 91*day)
+	add("", 200*day, 199*day)
+	store.purge(now)
+	store.purge(now)
+	var got string
+	if err := store.db.QueryRow("SELECT group_concat(channel, ',') FROM (SELECT channel FROM connection_history ORDER BY id)").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "recent-key,recent-key,connected-key,connected-key,…42,…42,"; got != want {
+		t.Fatalf("keys %q, want %q", got, want)
 	}
 }

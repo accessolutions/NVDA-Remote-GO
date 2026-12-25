@@ -14,7 +14,7 @@ const (
 	// Connections of a finished period may still be waiting to be written.
 	historyTotalsDelay = time.Hour
 
-	// Keys are only needed to understand something recent.
+	// A key which nobody has used for that long is hidden.
 	historyKeyRetention = 90 * 24 * time.Hour
 )
 
