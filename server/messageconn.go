@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -39,7 +41,11 @@ type rawConn struct {
 	reader     *bufio.Reader
 	terminator byte
 	limit      int
+	budget     messageBudget
 }
+
+// Largest group of messages written at once.
+const maxGroupBytes = 32 << 10
 
 var errMessageTooLarge = errors.New("the message exceeds the size limit")
 
@@ -55,19 +61,27 @@ func newRawConnWithReader(conn net.Conn, reader *bufio.Reader, terminator byte) 
 	if reader == nil {
 		reader = bufio.NewReader(conn)
 	}
-	return &rawConn{
+	raw := &rawConn{
 		conn:       conn,
 		reader:     reader,
 		terminator: terminator,
 	}
+	if conn != nil {
+		raw.budget.address = addressKey(getIP(conn))
+	}
+	return raw
 }
 
 func (r *rawConn) ReadMessage() ([]byte, error) {
+	r.budget.release()
 	var message []byte
 	for {
 		part, err := r.reader.ReadSlice(r.terminator)
 		if r.limit > 0 && len(message)+len(part) > r.limit {
 			return nil, errMessageTooLarge
+		}
+		if err := r.budget.grow(len(part)); err != nil {
+			return nil, err
 		}
 		// The slice belongs to the reader, so it has to be copied.
 		message = append(message, part...)
@@ -83,6 +97,25 @@ func (r *rawConn) ReadMessage() ([]byte, error) {
 
 func (r *rawConn) SetReadLimit(limit int) {
 	r.limit = limit
+}
+
+func (r *rawConn) releaseMemory() {
+	r.budget.release()
+}
+
+// WriteGroup writes several messages at once: each separate write costs an
+// encryption record and a system call, far more than the message itself.
+func (r *rawConn) WriteGroup(messages [][]byte) error {
+	size := 0
+	for _, b := range messages {
+		size += len(b) + 1
+	}
+	framed := make([]byte, 0, size)
+	for _, b := range messages {
+		framed = append(append(framed, b...), r.terminator)
+	}
+	_, err := r.conn.Write(framed)
+	return err
 }
 
 func (r *rawConn) WriteMessage(b []byte) error {
@@ -111,19 +144,62 @@ func (r *rawConn) RemoteAddr() net.Addr {
 // protocol message is carried in a single WebSocket text frame, so no newline
 // framing is used.
 type wsConn struct {
-	conn *websocket.Conn
+	conn   *websocket.Conn
+	budget messageBudget
 }
 
 func newWSConn(conn *websocket.Conn) *wsConn {
-	return &wsConn{conn: conn}
+	return &wsConn{conn: conn, budget: messageBudget{address: addressKey(getIPFromAddr(conn.RemoteAddr()))}}
 }
 
 func (w *wsConn) ReadMessage() ([]byte, error) {
-	_, data, err := w.conn.ReadMessage()
+	w.budget.release()
+	_, reader, err := w.conn.NextReader()
 	if err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(data, "\n"), nil
+	var message []byte
+	for {
+		if len(message) == cap(message) {
+			message = slices.Grow(message, max(512, len(message)/4))
+		}
+		n, err := reader.Read(message[len(message):cap(message)])
+		message = message[:len(message)+n]
+		if budgetErr := w.budget.grow(n); budgetErr != nil {
+			return nil, budgetErr
+		}
+		if errors.Is(err, io.EOF) {
+			return bytes.TrimRight(message, "\n"), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (w *wsConn) releaseMemory() {
+	w.budget.release()
+}
+
+// WriteGroup sends each message in its own frame, but all in one write when the
+// connection allows it.
+func (w *wsConn) WriteGroup(messages [][]byte) error {
+	conn, ok := w.conn.NetConn().(*peekedConn)
+	if ok {
+		conn.hold()
+	}
+	var err error
+	for _, b := range messages {
+		if err = w.WriteMessage(b); err != nil {
+			break
+		}
+	}
+	if ok {
+		if flushErr := conn.flush(); err == nil {
+			err = flushErr
+		}
+	}
+	return err
 }
 
 func (w *wsConn) WriteMessage(b []byte) error {

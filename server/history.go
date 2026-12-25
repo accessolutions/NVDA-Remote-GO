@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +41,8 @@ type adminHistoryStore struct {
 	queue     []func()
 	queueBusy bool
 	idle      *sync.Cond
+
+	totalsMu sync.Mutex
 }
 
 // enqueue schedules a write. It never blocks.
@@ -68,7 +69,10 @@ func (s *adminHistoryStore) drainQueue() {
 		s.queue[0] = nil
 		s.queue = s.queue[1:]
 		s.queueMu.Unlock()
-		write()
+		func() {
+			defer contain("the administration history")
+			write()
+		}()
 	}
 }
 
@@ -175,6 +179,15 @@ func storeBlockedClient(entry blockedClient) {
 INSERT OR REPLACE INTO blocked_channels (ip, channel, client_id, blocked_at)
 VALUES (?, ?, ?, ?)`, entry.IP, entry.Channel, entry.ClientID, entry.BlockedAt.UTC().UnixNano()); err != nil {
 		Log(LOG_INFO, "Warning: unable to store the block on "+entry.IP+" for channel "+entry.Channel+": "+err.Error())
+		return
+	}
+	store.sync()
+}
+
+// sync puts what is written safely on the disk, for what must not be lost.
+func (s *adminHistoryStore) sync() {
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
+		Log(LOG_DEBUG, "Unable to flush the administration history: "+err.Error())
 	}
 }
 
@@ -185,7 +198,9 @@ func deleteBlockedClient(ip, channel string) {
 	}
 	if _, err := store.db.Exec(`DELETE FROM blocked_channels WHERE ip = ? AND channel = ?`, ip, channel); err != nil {
 		Log(LOG_INFO, "Warning: unable to remove the stored block on "+ip+" for channel "+channel+": "+err.Error())
+		return
 	}
+	store.sync()
 }
 
 func currentAdminHistory() *adminHistoryStore {
@@ -217,6 +232,11 @@ func openAdminHistory(path string) (*adminHistoryStore, error) {
 		return closeWithError(err)
 	}
 	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		return closeWithError(err)
+	}
+	// A power cut may lose the last seconds of history, but cannot damage it. In
+	// exchange, the disk is not flushed for each connection.
+	if _, err := db.Exec("PRAGMA synchronous = NORMAL"); err != nil {
 		return closeWithError(err)
 	}
 	if _, err := db.Exec(`
@@ -254,7 +274,18 @@ CREATE TABLE IF NOT EXISTS blocked_channels (
 	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS connection_history_time ON connection_history(started_at, ended_at)"); err != nil {
 		return closeWithError(err)
 	}
-	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS resource_samples_time ON resource_samples(sampled_at)"); err != nil {
+	// These two only hold a few connections, see countConnections.
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS connection_history_long ON connection_history(started_at) WHERE ended_at - started_at > " + historyLongConnection); err != nil {
+		return closeWithError(err)
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS connection_history_open ON connection_history(started_at) WHERE ended_at IS NULL"); err != nil {
+		return closeWithError(err)
+	}
+	// It duplicated the primary key.
+	if _, err := db.Exec("DROP INDEX IF EXISTS resource_samples_time"); err != nil {
+		return closeWithError(err)
+	}
+	if _, err := db.Exec(historyTotalsSchema); err != nil {
 		return closeWithError(err)
 	}
 	// A process that was stopped abruptly cannot close its active sessions.
@@ -279,6 +310,7 @@ CREATE TABLE IF NOT EXISTS blocked_channels (
 func (s *adminHistoryStore) sampleLoop() {
 	ticker := time.NewTicker(adminHistorySampleInterval)
 	defer ticker.Stop()
+	defer contain("the administration history")
 	s.purge(time.Now())
 	lastPurge := time.Now()
 	for range ticker.C {
@@ -293,11 +325,26 @@ func (s *adminHistoryStore) sampleLoop() {
 	}
 }
 
-// purge forgets what is older than the retention period.
+// purge forgets what is older than the retention periods, once the totals which
+// need it are stored.
 func (s *adminHistoryStore) purge(now time.Time) {
+	if err := s.prepareTotals(now); err != nil {
+		Log(LOG_INFO, "Warning: unable to prepare the history totals: "+err.Error())
+		return
+	}
+	// The last two characters are enough to tell the connections of a day apart.
+	if _, err := s.db.Exec(`
+UPDATE connection_history SET channel = '…' || substr(channel, -2)
+WHERE started_at < ? AND ended_at IS NOT NULL AND channel <> '' AND substr(channel, 1, 1) <> '…'`,
+		now.Add(-historyKeyRetention).UTC().UnixNano()); err != nil {
+		Log(LOG_INFO, "Warning: unable to hide the old keys: "+err.Error())
+	}
 	limit := now.Add(-adminHistoryRetention).UTC().UnixNano()
 	if _, err := s.db.Exec("DELETE FROM resource_samples WHERE sampled_at < ?", limit); err != nil {
 		Log(LOG_INFO, "Warning: unable to purge the old resource samples: "+err.Error())
+	}
+	if _, err := s.db.Exec("DELETE FROM history_totals WHERE period_end < ?", limit); err != nil {
+		Log(LOG_INFO, "Warning: unable to purge the old totals: "+err.Error())
 	}
 	if _, err := s.db.Exec("DELETE FROM connection_history WHERE started_at < ? AND ended_at IS NOT NULL", limit); err != nil {
 		Log(LOG_INFO, "Warning: unable to purge the old connections: "+err.Error())
@@ -538,7 +585,7 @@ type historyPeriod struct {
 	End                 time.Time
 	DurationSeconds     float64
 	TotalConnections    int
-	UniqueIPs           map[string]struct{}
+	Addresses           int
 	SystemCPU           historyMetric
 	ProcessCPU          historyMetric
 	MemoryUsed          historyMetric
@@ -547,10 +594,7 @@ type historyPeriod struct {
 }
 
 func newHistoryPeriod(key, label string, start, end time.Time) *historyPeriod {
-	return &historyPeriod{
-		Key: key, Label: label, Start: start, End: end,
-		UniqueIPs: make(map[string]struct{}),
-	}
+	return &historyPeriod{Key: key, Label: label, Start: start, End: end}
 }
 
 func historyPeriodBounds(at time.Time, view string, location *time.Location) (string, string, time.Time, time.Time) {
@@ -592,76 +636,6 @@ func frenchMonth(month time.Month) string {
 	return months[int(month)-1]
 }
 
-func aggregateHistory(view string, connections []historyConnection, samples []historySample, now time.Time, location *time.Location) []*historyPeriod {
-	periods := make(map[string]*historyPeriod)
-	getPeriod := func(at time.Time) *historyPeriod {
-		key, label, start, end := historyPeriodBounds(at, view, location)
-		period := periods[key]
-		if period == nil {
-			period = newHistoryPeriod(key, label, start, end)
-			periods[key] = period
-		}
-		return period
-	}
-
-	for _, connection := range connections {
-		start := connection.Started
-		end := connection.Ended
-		if end.Before(start) {
-			continue
-		}
-		cursor := start
-		for cursor.Before(end) {
-			period := getPeriod(cursor)
-			_, _, _, periodEnd := historyPeriodBounds(cursor, view, location)
-			segmentEnd := end
-			if periodEnd.Before(segmentEnd) {
-				segmentEnd = periodEnd
-			}
-			period.TotalConnections++
-			if strings.TrimSpace(connection.IP) != "" {
-				period.UniqueIPs[connection.IP] = struct{}{}
-			}
-			period.DurationSeconds += segmentEnd.Sub(cursor).Seconds()
-			cursor = segmentEnd
-		}
-	}
-	for _, sample := range samples {
-		period := getPeriod(sample.At)
-		period.SystemCPU.add(sample.SystemCPU, sample.SystemCPUOK)
-		period.ProcessCPU.add(sample.ProcessCPU, sample.ProcessCPUOK)
-		period.MemoryUsed.add(sample.MemoryUsed, sample.MemoryUsedOK)
-		period.ProcessMemory.add(sample.ProcessMemoryMB, sample.ProcessMemoryOK)
-	}
-
-	nowLocal := now.In(location)
-	result := make([]*historyPeriod, 0, len(periods))
-	for _, period := range periods {
-		observationEnd := period.End
-		if observationEnd.After(nowLocal) {
-			observationEnd = nowLocal
-		}
-		if observationEnd.After(period.Start) {
-			period.AverageConcurrence = period.DurationSeconds / observationEnd.Sub(period.Start).Seconds()
-		}
-		result = append(result, period)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Start.After(result[j].Start) })
-	return result
-}
-
-func (s *adminHistoryStore) historyPeriods(view string) ([]*historyPeriod, error) {
-	connections, err := s.loadConnections(nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	samples, err := s.loadSamples(nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	return aggregateHistory(view, connections, samples, time.Now().UTC(), s.location), nil
-}
-
 func (s *adminHistoryStore) dayData(date string) (*historyPeriod, []historyConnection, []historySample, error) {
 	start, err := time.ParseInLocation("2006-01-02", date, s.location)
 	if err != nil || start.Format("2006-01-02") != date {
@@ -682,6 +656,7 @@ func (s *adminHistoryStore) dayData(date string) (*historyPeriod, []historyConne
 	if now.Before(observationEnd) {
 		observationEnd = now
 	}
+	addresses := make(map[string]struct{})
 	for _, connection := range connections {
 		from := connection.Started
 		if from.Before(start.UTC()) {
@@ -695,10 +670,11 @@ func (s *adminHistoryStore) dayData(date string) (*historyPeriod, []historyConne
 			period.TotalConnections++
 			period.DurationSeconds += to.Sub(from).Seconds()
 			if strings.TrimSpace(connection.IP) != "" {
-				period.UniqueIPs[connection.IP] = struct{}{}
+				addresses[connection.IP] = struct{}{}
 			}
 		}
 	}
+	period.Addresses = len(addresses)
 	for _, sample := range samples {
 		period.SystemCPU.add(sample.SystemCPU, sample.SystemCPUOK)
 		period.ProcessCPU.add(sample.ProcessCPU, sample.ProcessCPUOK)

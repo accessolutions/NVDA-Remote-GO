@@ -225,15 +225,38 @@ func (c *Client) write(b []byte) error {
 	return c.conn.WriteMessage(b)
 }
 
+// writeGroup sends several messages, in a single write when possible.
+func (c *Client) writeGroup(messages [][]byte) error {
+	writer, ok := c.conn.(interface{ WriteGroup([][]byte) error })
+	if !ok || len(messages) == 1 || loglevel >= LOG_PROTOCOL {
+		for _, b := range messages {
+			if err := c.write(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	size := 0
+	for _, b := range messages {
+		size += len(b)
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout(size))); err != nil {
+		return err
+	}
+	return writer.WriteGroup(messages)
+}
+
 // writeLoop is the only place writing protocol messages to the connection. It
 // also pings an idle client, and cuts one which never joins a channel.
 func (c *Client) writeLoop() {
+	defer contain(clientLabel(c))
+	defer c.Close()
 	ping := time.NewTicker(time.Duration(ping_sec) * time.Second)
 	defer ping.Stop()
 	join := time.NewTimer(c.s.joinTimeout)
 	defer join.Stop()
 	for {
-		var b []byte
+		var group [][]byte
 		select {
 		case <-c.ctx.Done():
 			return
@@ -245,12 +268,12 @@ func (c *Client) writeLoop() {
 			}
 			continue
 		case <-ping.C:
-			b = ping_msg
+			group = [][]byte{ping_msg}
 		case <-c.out.wake:
-			b = c.out.pop()
+			group = c.out.popGroup(maxGroupBytes)
 		}
-		for b != nil {
-			if err := c.write(b); err != nil {
+		for group != nil {
+			if err := c.writeGroup(group); err != nil {
 				Log(LOG_DEBUG, "Error sending message to client "+strconv.Itoa(c.GetID())+".\r\n"+err.Error()+"\r\nClosing connection.")
 				c.Close()
 				return
@@ -259,7 +282,7 @@ func (c *Client) writeLoop() {
 			if c.ctx.Err() != nil {
 				return
 			}
-			b = c.out.pop()
+			group = c.out.popGroup(maxGroupBytes)
 		}
 	}
 }
@@ -268,7 +291,7 @@ func (c *Client) writeLoop() {
 // must never wait for anything else: closing the connection is what releases a
 // blocked read or write.
 func (c *Client) closeOnDone() {
-	<-c.ctx.Done()
+	defer contain(clientLabel(c))
 	c.Lock()
 	c.closed = true
 	c.Unlock()
@@ -285,10 +308,14 @@ func (c *Client) isClosed() bool {
 // Handle client data.
 func (c *Client) listen() {
 	defer c.s.Done()
+	defer contain(clientLabel(c))
 	defer RemoveClient(c)
 	defer c.Close()
+	if budget, ok := c.conn.(interface{ releaseMemory() }); ok {
+		defer budget.releaseMemory()
+	}
 	c.conn.SetReadLimit(maxMessageBeforeJoin)
-	go c.closeOnDone()
+	context.AfterFunc(c.ctx, c.closeOnDone)
 	go c.writeLoop()
 	joined := false
 	for {

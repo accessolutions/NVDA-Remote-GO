@@ -39,6 +39,10 @@ func (q *outQueue) push(b []byte) bool {
 	if len(q.messages) >= outQueueMaxMessages || q.bytes >= outQueueMaxBytes {
 		return false
 	}
+	if q.bytes > queueMemoryFree && queueMemory.Load() > queueMemoryTotal {
+		return false
+	}
+	queueMemory.Add(int64(len(b)))
 	q.messages = append(q.messages, b)
 	q.bytes += len(b)
 	select {
@@ -59,10 +63,35 @@ func (q *outQueue) pop() []byte {
 	q.messages[0] = nil
 	q.messages = q.messages[1:]
 	q.bytes -= len(b)
+	queueMemory.Add(-int64(len(b)))
 	if len(q.messages) == 0 {
 		q.messages = nil
 	}
 	return b
+}
+
+// popGroup removes the oldest messages, up to the given size. It returns at least
+// one unless the queue is empty.
+func (q *outQueue) popGroup(maxBytes int) [][]byte {
+	first := q.pop()
+	if first == nil {
+		return nil
+	}
+	group := [][]byte{first}
+	for size := len(first); ; {
+		q.mu.Lock()
+		fits := len(q.messages) > 0 && size+len(q.messages[0]) <= maxBytes
+		q.mu.Unlock()
+		if !fits {
+			return group
+		}
+		b := q.pop()
+		if b == nil {
+			return group
+		}
+		group = append(group, b)
+		size += len(b)
+	}
 }
 
 // close drops what is left and ignores every later message.
@@ -70,6 +99,7 @@ func (q *outQueue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.closed = true
+	queueMemory.Add(-int64(q.bytes))
 	q.messages = nil
 	q.bytes = 0
 }

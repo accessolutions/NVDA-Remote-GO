@@ -108,7 +108,7 @@ func TestAcceptedConnectionsCarryTheDeadPeerSettings(t *testing.T) {
 	}
 	defer conn.Close()
 
-	tcp, ok := conn.(*net.TCPConn)
+	tcp, ok := plainConn(conn).(*net.TCPConn)
 	if !ok {
 		t.Fatalf("accepted connection is a %T, the tuning needs a *net.TCPConn", conn)
 	}

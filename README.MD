@@ -85,6 +85,11 @@ The server protects itself, and the other clients, from a connection which misbe
 - A client which reads too slowly is disconnected once 4096 messages or 32 MiB are waiting for it. It never delays the other clients of its channel.
 - A connection has 10 seconds to complete the TLS handshake, then 60 seconds to join a channel.
 - A message is limited to 256 KiB before joining a channel, and 64 MiB afterwards. The HTTPS relay has its own limits, set by the `-http-max-*` parameters.
+- One public address (or IPv6 /64 network) can hold 200 connections, and the server 4000 in total. Local and private addresses are only counted in the total, since a proxy may stand for many users.
+- Large messages share 256 MiB of memory, 80 MiB for one address. A client which goes over it is disconnected.
+- An address which tries 30 different keys where nobody is waiting has to wait up to 10 minutes before trying others. The keys it already used keep working.
+- An unexpected error while serving a client is logged and only disconnects this client.
+- The server checks every 30 seconds that it still answers. After 5 failures in a row, it logs what it was doing and exits, so that its supervisor starts it again.
 - The server starts with all of its listeners or not at all: if one port is already in use, it exits with an error. Run it under a supervisor, such as systemd or Docker with a restart policy, so that it is started again.
 
 
@@ -313,6 +318,8 @@ Example, with coturn listening on 5349 and its own name in the certificate:
 
 This is the path to the SSL certificate the program will use to communicate securely, as the NVDA addon uses TLS for secure communication.
 
+The server notices within a minute that the certificate and key files have been replaced, and uses the new ones without restarting. A warning is logged when the certificate expires in less than two weeks.
+
 
 #### `-key-file`
 
@@ -455,7 +462,8 @@ of addresses blocked from the dashboard. If this
 parameter is empty, the server stores `admin-history.db` next to the admin
 password file, or in the current directory when no password file is used.
 Use a persistent volume when running in Docker. Sessions and measurements
-older than two years are deleted automatically.
+older than two years are deleted automatically. After 90 days, only the last two
+characters of the keys are kept.
 
 The dashboard's **Historique** link provides three views: daily, monthly and
 yearly. Daily rows open a details page with hourly statistics, connection

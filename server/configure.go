@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -257,14 +258,14 @@ func Configure() error {
 		if gencertfile != "" {
 			Log(LOG_INFO, "The server has not generated its own self-signed certificate, and the -gen-certfile parameter is set to "+gencertfile+". This parameter will be ignored.")
 		}
-		cert, cerr := tls.LoadX509KeyPair(cert, key)
+		files, cerr := loadCertificateFiles(cert, key)
 		if cerr != nil {
 			Log_error("Error loading certificate and key files.\r\n" + cerr.Error() + "\r\nUnable to start server.")
 			Launch_fail()
 			return cerr
 		}
 		config = &tls.Config{
-			Certificates: []tls.Certificate{cert},
+			GetCertificate: files.get,
 		}
 	}
 
@@ -357,6 +358,10 @@ func Start() int {
 	}
 
 	Log(LOG_DEBUG, "Number of servers started: "+strconv.Itoa(num))
+	if _, set := os.LookupEnv("GOMEMLIMIT"); !set {
+		debug.SetMemoryLimit(memoryTarget)
+	}
+	go watch(Servers)
 	go signals_init()
 	return num
 }

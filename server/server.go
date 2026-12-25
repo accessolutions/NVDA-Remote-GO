@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"strconv"
 	"sync"
 )
@@ -153,9 +154,12 @@ func MessageReceived(c *Client, pmsg []byte) bool {
 			return true
 		}
 		if sendOrigin {
-			pmsg, err = JsonAdd(pmsg, "origin", id)
+			pmsg, err = addOrigin(pmsg, id)
 			if err != nil {
 				Log(LOG_DEBUG, "Error adding origin to message from client "+strconv.Itoa(id)+".\r\n"+err.Error()+"\r\nSending to all clients without origin field.")
+				if bytes.IndexByte(pmsg, '\n') >= 0 {
+					return true // It would be read as several messages.
+				}
 			}
 		}
 		cc.SendOthers(pmsg, c)

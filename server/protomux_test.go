@@ -321,7 +321,7 @@ func TestPeekedConnReplaysBufferedBytes(t *testing.T) {
 	if _, err := reader.Peek(1); err != nil {
 		t.Fatalf("unable to peek: %v", err)
 	}
-	wrapped := &peekedConn{Conn: right, reader: reader}
+	wrapped := newPeekedConn(right, reader)
 	buf := make([]byte, 11)
 	if _, err := io.ReadFull(wrapped, buf); err != nil {
 		t.Fatalf("unable to read through the wrapper: %v", err)

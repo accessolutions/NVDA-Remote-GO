@@ -349,13 +349,19 @@ func (s *Server) handleHTTPSessionPoll(w http.ResponseWriter, r *http.Request, s
 		writeHTTPRelayError(w, http.StatusBadRequest, "invalid_after", "The after sequence is invalid")
 		return
 	}
-	if len(messages) == 0 && wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	// A wake-up may be about messages already delivered by an earlier poll, so
+	// only a message or the end of the wait ends the loop.
+	for waiting := true; waiting && len(messages) == 0; {
 		select {
 		case <-session.notify:
 		case <-timer.C:
+			waiting = false
 		case <-session.ctx.Done():
+			waiting = false
+		case <-r.Context().Done():
+			return
 		case <-reader.replaced:
 			writeHTTPRelayError(w, http.StatusConflict, "poll_active", "Another reader has taken over")
 			return
@@ -406,10 +412,15 @@ func (s *httpSession) bodyLimit() int64 {
 
 func decodeHTTPJSON(w http.ResponseWriter, r *http.Request, value interface{}, limit int64) error {
 	defer limitRequestBody(w, r, limit)()
-	decoder := json.NewDecoder(r.Body)
+	budget := &budgetReader{Reader: r.Body, budget: messageBudget{address: addressKey(getIPFromAddr(httpRemoteAddr(r.RemoteAddr)))}}
+	defer budget.budget.release()
+	decoder := json.NewDecoder(budget)
 	if err := decoder.Decode(value); err != nil {
 		if errors.Is(err, io.EOF) {
 			return err
+		}
+		if errors.Is(err, errMessageMemory) {
+			return errHTTPBodyTooLarge
 		}
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
@@ -425,6 +436,20 @@ func decodeHTTPJSON(w http.ResponseWriter, r *http.Request, value interface{}, l
 		return err
 	}
 	return nil
+}
+
+// budgetReader accounts for the memory a request body takes while it is decoded.
+type budgetReader struct {
+	io.Reader
+	budget messageBudget
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if budgetErr := b.budget.grow(n); budgetErr != nil {
+		return 0, budgetErr
+	}
+	return n, err
 }
 
 func isJSONContentType(value string) bool {

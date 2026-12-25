@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	geoCacheMax     = 5000
 	geoCacheTTL     = 24 * time.Hour
 	geoRetryDelay   = 10 * time.Minute
 	geoHTTPTimeout  = 8 * time.Second
@@ -67,6 +68,22 @@ var (
 	geoClient  = &http.Client{Timeout: geoHTTPTimeout}
 )
 
+// purgeGeoCache forgets the addresses whose result has expired, or every one
+// which is not being looked up when that is not enough. The caller must hold the
+// lock.
+func purgeGeoCache(now time.Time) {
+	for _, all := range []bool{false, true} {
+		for ip, entry := range geoCache {
+			if !entry.inFlight && (all || (now.After(entry.expiresAt) && now.After(entry.retryAt))) {
+				delete(geoCache, ip)
+			}
+		}
+		if len(geoCache) < geoCacheMax {
+			return
+		}
+	}
+}
+
 // requestGeoLocation starts a non-blocking lookup for a public IP address.
 // Results are cached because the same client can reconnect frequently and the
 // free API endpoint has a daily request limit.
@@ -82,11 +99,15 @@ func requestGeoLocation(ip string) {
 		geoCacheMu.Unlock()
 		return
 	}
+	if len(geoCache) >= geoCacheMax {
+		purgeGeoCache(now)
+	}
 	entry.inFlight = true
 	geoCache[ip] = entry
 	geoCacheMu.Unlock()
 
 	go func() {
+		defer contain("a geolocation request")
 		location, err := lookupGeoLocation(ip)
 
 		geoCacheMu.Lock()

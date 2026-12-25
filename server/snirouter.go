@@ -211,13 +211,23 @@ func (l *sniListener) fail(err error) {
 	l.once.Do(func() { close(l.done) })
 }
 
+// sniReaders holds the large buffers of the detection. They are needed for an
+// instant only, and keeping one per client would double what a client costs.
+var sniReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, sniPeekSize) }}
+
 // route decides whether a connection must be forwarded elsewhere.
 func (l *sniListener) route(conn net.Conn) {
+	defer containConn(conn)
 	if err := conn.SetDeadline(time.Now().Add(l.detect)); err != nil {
 		conn.Close()
 		return
 	}
-	reader := bufio.NewReaderSize(conn, sniPeekSize)
+	reader := sniReaders.Get().(*bufio.Reader)
+	reader.Reset(conn)
+	defer func() {
+		reader.Reset(nil)
+		sniReaders.Put(reader)
+	}()
 	target := l.routes.target(peekServerName(reader))
 	// The detection deadline must be cleared, otherwise every connection would
 	// be torn down a few seconds after it is established.
@@ -227,19 +237,20 @@ func (l *sniListener) route(conn net.Conn) {
 	}
 	if target == "" {
 		select {
-		case l.conns <- &peekedConn{Conn: conn, reader: reader}:
+		case l.conns <- newPeekedConn(conn, reader):
 		case <-l.done:
 			conn.Close()
 		}
 		return
 	}
-	l.forward(conn, reader, target)
+	buffered, _ := reader.Peek(reader.Buffered())
+	l.forward(conn, append([]byte(nil), buffered...), target)
 }
 
 // forward relays a connection to the endpoint declared for its server name. The
 // bytes already buffered are replayed first, so the target service sees an
 // untouched TLS stream and performs its own handshake.
-func (l *sniListener) forward(conn net.Conn, reader *bufio.Reader, target string) {
+func (l *sniListener) forward(conn net.Conn, buffered []byte, target string) {
 	upstream, err := net.DialTimeout("tcp", target, l.detect)
 	if err != nil {
 		addr := ""
@@ -258,17 +269,28 @@ func (l *sniListener) forward(conn net.Conn, reader *bufio.Reader, target string
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, reader)
+		if _, err := upstream.Write(buffered); err == nil {
+			_, _ = io.Copy(upstream, plainConn(conn))
+		}
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, upstream)
+		_, _ = io.Copy(plainConn(conn), upstream)
 		closeWrite(conn)
 	}()
 	wg.Wait()
 	conn.Close()
 	upstream.Close()
+}
+
+// plainConn gives access to the TCP connection itself, between two of which the
+// kernel copies the media without going through the server.
+func plainConn(conn net.Conn) net.Conn {
+	if counted, ok := conn.(*countedConn); ok {
+		return counted.TCPConn
+	}
+	return conn
 }
 
 // closeWrite signals the end of the stream in one direction while leaving the

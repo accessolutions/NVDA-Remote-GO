@@ -253,7 +253,7 @@ func historyPeriodViewFor(period *historyPeriod, view string) historyPeriodView 
 		TotalConnections:   period.TotalConnections,
 		CumulativeDuration: formatHistoryDuration(time.Duration(period.DurationSeconds * float64(time.Second))),
 		AverageConcurrent:  formatHistoryNumber(period.AverageConcurrence),
-		UniqueIPs:          len(period.UniqueIPs),
+		UniqueIPs:          period.Addresses,
 		SystemCPU:          historyMetricViewFor(period.SystemCPU, "%"),
 		ProcessCPU:         historyMetricViewFor(period.ProcessCPU, "%"),
 		MemoryUsed:         historyMetricViewFor(period.MemoryUsed, "%"),

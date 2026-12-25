@@ -56,8 +56,7 @@ Screen sharing failed: The connection could not be established
 incohérente : `-screen-share` sans `-turn-url`, une URL `turn:`/`turns:` sans
 `-turn-secret-file`, ou un secret introuvable.
 
-> **Piège.** `renew.sh` se contente d'un `docker restart`, qui conserve les
-> arguments du conteneur, alors que `deploy-letsencrypt.sh` fait `docker rm -f`
+> **Piège.** `renew.sh` ne touche pas au conteneur, alors que `deploy-letsencrypt.sh` fait `docker rm -f`
 > puis `docker run`. Toute option passée à la main dans un `docker run` est donc
 > perdue au déploiement suivant. Elles doivent toutes vivre dans `.env`.
 
@@ -99,7 +98,7 @@ donc pas y lancer un nginx dédié. La validation Let's Encrypt (challenge
 2. `certbot` (conteneur jetable) obtient le certificat en mode `--webroot`.
 3. Le conteneur `nvdaremote` est recréé avec le volume `le-etc` monté et
    `-cert-file fullchain.pem -key-file privkey.pem`.
-4. Une tâche cron renouvelle et redémarre le conteneur si le certificat change.
+4. Une tâche cron renouvelle le certificat ; le serveur l'adopte sans redémarrer.
 
 > Le port 80 n'a **aucun impact** sur l'accès distant NVDA Remote. Il sert
 > uniquement à la validation du domaine par l'autorité de certification.
@@ -110,7 +109,7 @@ donc pas y lancer un nginx dédié. La validation Let's Encrypt (challenge
 |---|---|
 | `.env.example` | Modèle de configuration. À copier en `.env`, qui n'est pas versionné. |
 | `deploy-letsencrypt.sh` | Déploiement complet (webroot + émission + conteneur + cron). |
-| `renew.sh` | Renouvellement + redémarrage conditionnel, appelé par cron. |
+| `renew.sh` | Renouvellement, appelé par cron. |
 
 ## Réexécuter / adapter
 
@@ -128,7 +127,8 @@ Test à blanc sans consommer le quota Let's Encrypt : mettez `STAGING=1` dans
 
 - Cron utilisateur (déjà installé) : `17 3,15 * * *` → `~/nvdaremote-renew.sh`.
 - certbot ne renouvelle qu'à **~30 jours** de l'expiration ; en cas de
-  renouvellement, le conteneur `nvdaremote` est redémarré.
+  renouvellement, le serveur adopte le nouveau certificat en une minute, sans couper
+  personne.
 - Journal : `~/nvdaremote-renew.log`.
 
 Renouvellement / vérification manuelle :
@@ -141,7 +141,7 @@ NO_DELAY=1 ~/nvdaremote-renew.sh
 > atteindre 8 minutes** avant de tenter le renouvellement, afin de lisser la
 > charge sur Let's Encrypt. Ce n'est pas un blocage. `NO_DELAY=1` supprime ce
 > délai pour les vérifications manuelles, et `DRY_RUN=1` effectue un essai à
-> blanc sans émettre de certificat ni redémarrer le conteneur.
+> blanc sans émettre de certificat.
 
 ### Points de vigilance
 

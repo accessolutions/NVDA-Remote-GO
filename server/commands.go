@@ -71,6 +71,12 @@ func init() {
 			return
 		}
 
+		if !joinGuesses.allow(addressKey(c.GetIP()), db.Channel, FindChannel(db.Channel) != nil, time.Now()) {
+			Log(LOG_INFO, "Warning: "+c.GetIP()+" has tried too many keys where nobody was waiting. It has to wait before trying others.")
+			c.Close()
+			return
+		}
+
 		c.SetConnectionType(db.ConnectionType)
 		JoinChannel(db.Channel, password, locked, c)
 	})

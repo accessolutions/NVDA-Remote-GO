@@ -126,11 +126,6 @@ func (s *Server) accept(listener net.Listener) {
 			s.Stop()
 			break
 		}
-		if reason := connectionRefusal(getIP(conn)); reason != "" {
-			logRefusedConnection(getIP(conn), "tcp", reason)
-			conn.Close()
-			continue
-		}
 		go s.serveRaw(conn)
 	}
 }
@@ -138,6 +133,7 @@ func (s *Server) accept(listener net.Listener) {
 // serveRaw completes the TLS handshake, then runs the client. A connection which
 // never finishes its handshake is closed without ever becoming a client.
 func (s *Server) serveRaw(conn net.Conn) {
+	defer containConn(conn)
 	if tc, ok := conn.(*tls.Conn); ok {
 		ctx, cancel := context.WithTimeout(s.ctx, protocolDetectTimeout)
 		err := tc.HandshakeContext(ctx)
@@ -147,6 +143,14 @@ func (s *Server) serveRaw(conn net.Conn) {
 			Log(LOG_DEBUG, "Closing the connection from "+getIP(conn)+", the TLS handshake failed.\r\n"+err.Error())
 			return
 		}
+	}
+	if answerWatchdog(conn) {
+		return
+	}
+	if reason := connectionRefusal(getIP(conn)); reason != "" {
+		logRefusedConnection(getIP(conn), "tcp", reason)
+		conn.Close()
+		return
 	}
 	if client := s.newRawClient(conn, nil); client != nil {
 		client.listen()

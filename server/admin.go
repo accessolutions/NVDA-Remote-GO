@@ -132,7 +132,13 @@ func createAdminSession() (string, error) {
 		return "", err
 	}
 	adminSessionsMu.Lock()
-	adminSessions[token] = time.Now().Add(adminSessionTTL)
+	now := time.Now()
+	for other, expiry := range adminSessions {
+		if now.After(expiry) {
+			delete(adminSessions, other)
+		}
+	}
+	adminSessions[token] = now.Add(adminSessionTTL)
 	adminSessionsMu.Unlock()
 	return token, nil
 }
@@ -859,7 +865,8 @@ func handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			if !writeSnapshot() {
+			// The page may have been left open after a logout or an expiry.
+			if !adminRequestAuthorized(r) || !writeSnapshot() {
 				return
 			}
 		}
@@ -1120,6 +1127,9 @@ document.addEventListener('click',function(e){
 });
 var es=new EventSource('ADMINPATH/events');
 es.onmessage=function(e){try{render(JSON.parse(e.data));}catch(err){}};
+// Le navigateur se reconnecte seul après une coupure ; il n'abandonne que si le
+// serveur refuse, c'est-à-dire quand la session est terminée.
+es.onerror=function(){if(es.readyState===EventSource.CLOSED){setStatus('Session terminée : la page n\'est plus mise à jour. Rechargez-la pour vous reconnecter.',true);}};
 </script>
 </body>
 </html>`

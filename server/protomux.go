@@ -24,20 +24,69 @@ const rawProtocolPrefix byte = '{'
 var protocolDetectTimeout = 10 * time.Second
 
 // peekedConn hands a connection over to net/http after some bytes have already
-// been buffered by the protocol detection. Reads go through the buffered reader
-// so that nothing consumed during detection is lost, while every other method is
-// forwarded to the underlying connection.
+// been buffered by the protocol detection. Those bytes are delivered first, so
+// that nothing consumed during detection is lost, then reads go straight to the
+// underlying connection, like every other method.
 //
 // Note: net/http populates Request.TLS by type asserting the connection to
 // *tls.Conn. Because the connection is wrapped here, Request.TLS is nil for
 // requests served through this listener. The server never relies on it.
+//
+// Several writes can also be gathered into one, between hold and flush.
 type peekedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	pending []byte // Read during the detection, not delivered yet.
+
+	writeMu sync.Mutex
+	holding bool
+	held    []byte
+}
+
+// newPeekedConn takes what the reader holds, so that the reader itself can be
+// used for another connection.
+func newPeekedConn(conn net.Conn, reader *bufio.Reader) *peekedConn {
+	buffered, _ := reader.Peek(reader.Buffered())
+	return &peekedConn{Conn: conn, pending: append([]byte(nil), buffered...)}
 }
 
 func (p *peekedConn) Read(b []byte) (int, error) {
-	return p.reader.Read(b)
+	if len(p.pending) == 0 {
+		return p.Conn.Read(b)
+	}
+	n := copy(b, p.pending)
+	if p.pending = p.pending[n:]; len(p.pending) == 0 {
+		p.pending = nil
+	}
+	return n, nil
+}
+
+func (p *peekedConn) Write(b []byte) (int, error) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.holding {
+		p.held = append(p.held, b...)
+		return len(b), nil
+	}
+	return p.Conn.Write(b)
+}
+
+func (p *peekedConn) hold() {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.holding = true
+}
+
+func (p *peekedConn) flush() error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.holding = false
+	held := p.held
+	p.held = nil
+	if len(held) == 0 {
+		return nil
+	}
+	_, err := p.Conn.Write(held)
+	return err
 }
 
 // protocolListener wraps a TLS listener and splits incoming connections between
@@ -93,6 +142,7 @@ func (p *protocolListener) fail(err error) {
 
 // classify determines which protocol a connection speaks and routes it.
 func (p *protocolListener) classify(conn net.Conn) {
+	defer containConn(conn)
 	deadline := time.Now().Add(protocolDetectTimeout)
 	if err := conn.SetDeadline(deadline); err != nil {
 		p.abort(conn, "unable to set the protocol detection deadline", err)
@@ -106,6 +156,9 @@ func (p *protocolListener) classify(conn net.Conn) {
 			p.abort(conn, "the TLS handshake failed", err)
 			return
 		}
+	}
+	if answerWatchdog(conn) {
+		return
 	}
 	reader := bufio.NewReader(conn)
 	first, err := reader.Peek(1)
@@ -133,7 +186,7 @@ func (p *protocolListener) classify(conn net.Conn) {
 		return
 	}
 	select {
-	case p.conns <- &peekedConn{Conn: conn, reader: reader}:
+	case p.conns <- newPeekedConn(conn, reader):
 	case <-p.done:
 		conn.Close()
 	}

@@ -2,9 +2,9 @@
 # =============================================================================
 # renew.sh
 # -----------------------------------------------------------------------------
-# Renouvelle le certificat Let's Encrypt du domaine si necessaire, puis
-# redemarre le conteneur du serveur uniquement en cas de renouvellement
-# effectif (le serveur Go lit le certificat au demarrage).
+# Renouvelle le certificat Let's Encrypt du domaine si necessaire. Le serveur
+# Go surveille les fichiers et adopte le nouveau certificat en une minute, sans
+# redemarrage : personne n'est deconnecte.
 #
 # Les parametres sont repris du fichier .env place a cote de ce script, comme
 # pour deploy-letsencrypt.sh. Aucun secret n'est stocke ici.
@@ -28,7 +28,7 @@
 #    manuelle immediate, lancer avec NO_DELAY=1.
 #
 # Variables d'environnement acceptees :
-#   DRY_RUN=1   essai a blanc, aucun certificat emis, aucun redemarrage
+#   DRY_RUN=1   essai a blanc, aucun certificat emis
 #   NO_DELAY=1  supprime le delai aleatoire (verification manuelle)
 # =============================================================================
 set -eu
@@ -39,14 +39,12 @@ if [ -f "${SCRIPT_DIR}/.env" ]; then
     . "${SCRIPT_DIR}/.env"
 fi
 
-SERVER_NAME="${SERVER_NAME:-nvdaremote}"
 WEBROOT="${WEBROOT:-/var/www/html}"
 VOL_ETC="${VOL_ETC:-le-etc}"
 VOL_LIB="${VOL_LIB:-le-lib}"
 # Volume Docker contenant le webroot du defi HTTP-01. S'il est vide, le webroot
 # est pris directement sur le systeme de fichiers de l'hote.
 VOL_WEB="${VOL_WEB:-}"
-FLAG="/etc/letsencrypt/nvdaremote.renewed"
 DRY_RUN="${DRY_RUN:-0}"
 NO_DELAY="${NO_DELAY:-0}"
 
@@ -71,17 +69,10 @@ docker run --rm \
   -v "${VOL_LIB}:/var/lib/letsencrypt" \
   -v "${webroot_mount}" \
   certbot/certbot renew --webroot -w "${WEBROOT}" \
-  --non-interactive --deploy-hook "touch ${FLAG}" ${extra}
+  --non-interactive ${extra}
 
 if [ "${DRY_RUN}" = "1" ]; then
-    echo "$(date '+%F %T') Essai a blanc termine, aucun redemarrage."
-    exit 0
-fi
-
-if docker run --rm -v "${VOL_ETC}:/etc/letsencrypt" alpine test -f "${FLAG}"; then
-  echo "$(date '+%F %T') Certificat renouvele -> redemarrage ${SERVER_NAME}"
-  docker restart "${SERVER_NAME}"
-  docker run --rm -v "${VOL_ETC}:/etc/letsencrypt" alpine rm -f "${FLAG}"
+    echo "$(date '+%F %T') Essai a blanc termine."
 else
-  echo "$(date '+%F %T') Aucun renouvellement necessaire"
+    echo "$(date '+%F %T') Verification du certificat terminee."
 fi

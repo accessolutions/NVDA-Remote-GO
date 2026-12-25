@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,8 +16,9 @@ import (
 // do not send a meaningful Origin header; access control is handled at the
 // channel/authentication layer.
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  16384,
+	ReadBufferSize:  4096,
 	WriteBufferSize: 16384,
+	WriteBufferPool: &sync.Pool{}, // An idle client needs no write buffer.
 	CheckOrigin:     func(r *http.Request) bool { return true },
 	Subprotocols:    []string{"nvdaremote/2.0"},
 }

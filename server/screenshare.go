@@ -221,7 +221,7 @@ func routeSignaling(c *Client, cc *ClientChannel, db *Data, msg []byte) {
 		sendSignalingError(c, "target_not_found")
 		return
 	}
-	out, err := JsonAdd(msg, "origin", id)
+	out, err := addOrigin(msg, id)
 	if err != nil {
 		Log(LOG_DEBUG, "Error adding origin to a signaling message from client "+strconv.Itoa(id)+".\r\n"+err.Error())
 		return

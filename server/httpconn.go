@@ -136,11 +136,23 @@ func (m *httpRelayManager) create(remoteAddr net.Addr) (*httpSession, string, er
 	return nil, "", errors.New("unable to allocate an HTTP relay session identifier")
 }
 
+// get returns a session unless it has expired. The others are left to the
+// periodic sweep: walking them all at each request would cost more and more.
 func (m *httpRelayManager) get(id string) *httpSession {
-	m.expireInactive()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.sessions[id]
+	session := m.sessions[id]
+	m.mu.Unlock()
+	if session == nil {
+		return nil
+	}
+	session.mu.Lock()
+	expired := m.config.sessionTTL > 0 && time.Since(session.lastActivity) > m.config.sessionTTL
+	session.mu.Unlock()
+	if expired {
+		session.close()
+		return nil
+	}
+	return session
 }
 
 func (m *httpRelayManager) start() {
