@@ -1,3 +1,6 @@
 *.pem binary
 # Executed by Linux, including after a "git archive" made on Windows.
 *.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+*.timer text eol=lf

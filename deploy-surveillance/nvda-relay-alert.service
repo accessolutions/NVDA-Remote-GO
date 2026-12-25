@@ -1,0 +1,9 @@
+[Unit]
+Description=Contrôle du relais NVDA Remote, email en cas de panne
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+ExecStart=/usr/local/sbin/nvda-relay-alert.py
