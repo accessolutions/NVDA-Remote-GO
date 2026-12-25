@@ -354,13 +354,16 @@ func TestCertificateIsReplacedWithoutRestart(t *testing.T) {
 	}
 }
 
+func TestWatchdogChecksTheSharedPort(t *testing.T) {
+	if err := probeServer(startMuxServer(t, true)); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestWatchdogSeesWhetherTheServerAnswers(t *testing.T) {
 	raw := startRawServer(t)
-	mux := startMuxServer(t, true)
-	for _, addr := range []string{raw.Addr(), mux} {
-		if err := probeServer(addr); err != nil {
-			t.Errorf("%s: %v", addr, err)
-		}
+	if err := probeServer(raw.Addr()); err != nil {
+		t.Error(err)
 	}
 	list, _ := snapshotClients()
 	for _, c := range list {
